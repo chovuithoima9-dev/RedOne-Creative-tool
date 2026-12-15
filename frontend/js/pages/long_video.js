@@ -6,7 +6,7 @@ import { makeRetryFailedButton, makeSelectionToolbar, attachCardCheckbox } from 
 
 const form = {
   prompts: ['', ''],
-  quality: 'fast',
+  quality: 'lite_lp',
   aspect: '16:9',
   duration: 8,
   taskName: '',
@@ -14,26 +14,22 @@ const form = {
   startImagePreviewUrl: null,
 };
 
-// Duration encoded in model_key for Omni Flash; Veo 3.1 keys are fixed at 8s.
+// Duration encoded in model_key for Omni 1.2 Flash & Veo 3.1 Lite (HTrJv Dec 2026).
 const DURATION_BY_MODEL = {
-  omni_flash: [4, 6, 8, 10],
-  lite:       [8],
-  fast:       [8],
-  quality:    [8],
-  lite_lp:    [8],
+  omni_flash: [4, 6, 8, 10, 15],
+  lite:       [4, 6, 8],
+  lite_lp:    [4, 6, 8],
 };
 
 // Short labels so they fit the narrow config column (see content.js).
 const MODEL_LABELS = {
-  omni_flash: 'Omni Flash · 7–15 credit/cảnh (theo độ dài)',
-  lite_lp:    'Veo 3.1 Lite · Miễn phí (chậm)',
-  lite:       'Veo 3.1 Lite · 5 credit/cảnh',
-  fast:       'Veo 3.1 Fast · 10 credit/cảnh',
-  quality:    'Veo 3.1 Quality · 100 credit/cảnh',
+  lite_lp:    'Veo 3.1 - Lite [Lower Priority] · 0 credit/cảnh (Ultra)',
+  lite:       'Veo 3.1 - Lite · 5 credit/cảnh (Ultra) / 10 (Pro·Free)',
+  omni_flash: 'Omni 1.2 Flash · 12–60 credit/cảnh (4–15s)',
 };
-// Omni Flash gained I2V on 2026-07-20 → same list for both cases now.
-const MODELS_NO_IMAGE = ['omni_flash', 'lite_lp', 'lite', 'fast', 'quality'];
-const MODELS_WITH_IMAGE = ['omni_flash', 'lite_lp', 'lite', 'fast', 'quality'];
+const OMNI_FLASH_CREDITS = { 4: 12, 6: 18, 8: 24, 10: 30, 15: 60 };
+const MODELS_NO_IMAGE = ['lite_lp', 'lite', 'omni_flash'];
+const MODELS_WITH_IMAGE = ['lite_lp', 'lite', 'omni_flash'];
 
 function defaultTaskName() {
   const d = new Date();
@@ -88,7 +84,7 @@ export function renderLongVideo(root) {
         el('label', { class: 'field-label' }, 'Độ dài mỗi cảnh'),
         el('select', { class: 'select', id: 'lv-duration' }),
         el('div', { class: 'field-help' },
-          'Chỉ Omni Flash hỗ trợ tùy chỉnh (4/6/8/10s). Veo 3.1 cố định 8s.'),
+          'Omni 1.2 Flash hỗ trợ 4/6/8/10/15s. Veo 3.1 Lite hỗ trợ 4/6/8s.'),
       ),
       el('div', { class: 'field-group' },
         el('label', { class: 'field-label' }, 'Tỉ lệ'),
@@ -120,9 +116,27 @@ export function renderLongVideo(root) {
     ),
   ));
 
+  function updateQualityHelp() {
+    const help = root.querySelector('#lv-quality-help');
+    if (!help) return;
+    const d = parseInt(form.duration, 10) || 8;
+    const scenes = Math.max(1, form.prompts.length);
+    if (form.quality === 'lite_lp') {
+      help.textContent = `Veo 3.1 - Lite [Lower Priority] (${d}s): 0 credit / cảnh (chỉ gói Ultra) • Dự kiến ${scenes} cảnh = 0 credit`;
+      help.style.color = 'var(--green)';
+    } else if (form.quality === 'omni_flash') {
+      const cr = OMNI_FLASH_CREDITS[d] || 24;
+      help.textContent = `Omni 1.2 Flash (${d}s): ${cr} credit / cảnh • Dự kiến ${scenes} cảnh = ${scenes * cr} credit`;
+      help.style.color = 'var(--text-dim)';
+    } else {
+      help.textContent = `Veo 3.1 - Lite (${d}s): 5 credit/cảnh (Ultra) · 10 credit/cảnh (Pro·Free) • Dự kiến ${scenes} cảnh = ${scenes * 5} cr (Ultra) / ${scenes * 10} cr (Pro·Free)`;
+      help.style.color = 'var(--text-dim)';
+    }
+    help.style.fontWeight = '600';
+  }
+
   function refreshModelDropdown() {
     const sel = root.querySelector('#lv-quality');
-    const help = root.querySelector('#lv-quality-help');
     if (!sel) return;
     const allowed = form.startImagePath ? MODELS_WITH_IMAGE : MODELS_NO_IMAGE;
     const prev = form.quality;
@@ -132,9 +146,7 @@ export function renderLongVideo(root) {
     }
     form.quality = allowed.includes(prev) ? prev : 'lite_lp';
     sel.value = form.quality;
-    if (help) {
-      help.textContent = 'Omni Flash hỗ trợ 4/6/8/10s; các model Veo 3.1 cố định 8s';
-    }
+    updateQualityHelp();
   }
   refreshModelDropdown();
 
@@ -148,10 +160,16 @@ export function renderLongVideo(root) {
     const prev = form.duration;
     clear(sel);
     for (const d of allowed) {
-      sel.appendChild(el('option', { value: String(d) }, `${d} giây`));
+      const tag = form.quality === 'lite_lp'
+        ? '0 credit'
+        : form.quality === 'omni_flash'
+          ? `${OMNI_FLASH_CREDITS[d] || 24} credit`
+          : (d < 8 ? '5 credit (Ultra)' : '5 cr Ultra / 10 cr Pro·Free');
+      sel.appendChild(el('option', { value: String(d) }, `${d} giây · ${tag}`));
     }
     form.duration = allowed.includes(prev) ? prev : (allowed.includes(8) ? 8 : allowed[allowed.length - 1]);
     sel.value = String(form.duration);
+    updateQualityHelp();
   }
   refreshDurationDropdown();
   root.querySelector('#lv-quality').addEventListener('change', (e) => {
@@ -160,6 +178,7 @@ export function renderLongVideo(root) {
   });
   root.querySelector('#lv-duration').addEventListener('change', (e) => {
     form.duration = parseInt(e.target.value, 10) || 8;
+    updateQualityHelp();
   });
   const nameInput = root.querySelector('#lv-taskname');
   nameInput.value = form.taskName || defaultTaskName();
@@ -235,6 +254,7 @@ export function renderLongVideo(root) {
       list.appendChild(row);
     });
     countEl.textContent = `${form.prompts.length} cảnh`;
+    updateQualityHelp();
     if (_scroller) _scroller.scrollTop = _scrollTop;
   }
   refreshList();

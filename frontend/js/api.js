@@ -83,30 +83,29 @@ export const api = {
       { body: { item_ids: itemIds, resolution } }),
   },
 
-  shakker: {
-    account: () => request('GET', '/api/shakker/account'),
-    models: (params) => request('GET', '/api/shakker/models', { params }),
-    loras: (params) => request('GET', '/api/shakker/loras', { params }),
-    generate: (payload) => request('POST', '/api/shakker/generate', { body: payload }),
-    upscale: (payload) => request('POST', '/api/shakker/upscale', { body: payload }),
-    upscaleEstimate: (payload) => request('POST', '/api/shakker/upscale/estimate', { body: payload }),
-    cancel: (taskId) => request('POST', `/api/shakker/cancel/${taskId}`),
-    retryItem: (itemId) => request('POST', `/api/shakker/item/${itemId}/retry`),
-    retryFailed: (taskId) => request('POST', `/api/shakker/${taskId}/retry-failed`),
-    retryItems: (taskId, itemIds) => request('POST', `/api/shakker/${taskId}/retry-items`, { body: { item_ids: itemIds } }),
-    uploadRef: (file) => {
+  imageEditor: {
+    upload: (file, flowAccountEmail = null) => {
       const fd = new FormData();
       fd.append('file', file);
-      return request('POST', '/api/shakker/upload-ref', { form: fd });
+      if (flowAccountEmail) fd.append('flow_account_email', flowAccountEmail);
+      return request('POST', '/api/image/editor/upload', { form: fd });
     },
+    detect: (payload) => request('POST', '/api/image/editor/detect', { body: payload }),
+    apply: (payload) => request('POST', '/api/image/editor/apply', { body: payload }),
+    upscale: (payload) => request('POST', '/api/image/editor/upscale', { body: payload }),
+    upscale8k: (payload) => request('POST', '/api/image/editor/upscale-8k', { body: payload }),
+    commit: (payload) => request('POST', '/api/image/editor/commit', { body: payload }),
   },
 
-  shakkerAccounts: {
-    list: () => request('GET', '/api/shakker-accounts'),
-    del: (id) => request('DELETE', `/api/shakker-accounts/${id}`),
-    toggle: (id) => request('POST', `/api/shakker-accounts/${id}/toggle`),
-    check: (id) => request('POST', `/api/shakker-accounts/${id}/check`),
-    checkAll: () => request('POST', '/api/shakker-accounts/check-all'),
+  projectMedia: {
+    local: (limit = 300) => request('GET', '/api/project-media/local', { params: { limit } }),
+    flow: (projectId = null, flowAccountEmail = null) => request('GET', '/api/project-media/flow', {
+      params: {
+        ...(projectId ? { project_id: projectId } : {}),
+        ...(flowAccountEmail ? { flow_account_email: flowAccountEmail } : {}),
+      },
+    }),
+    importFlow: (payload) => request('POST', '/api/project-media/import-flow', { body: payload }),
   },
 
   analyzer: {
@@ -218,7 +217,7 @@ export const api = {
     getTeamCredentials: (teamId) => request('GET', '/api/hub/team-credentials', { params: teamId ? { team_id: teamId } : {} }),
     setTeamCredentials: (payload) => request('POST', '/api/hub/team-credentials', { body: payload }),
     delTeamCredentials: (teamId) => request('DELETE', '/api/hub/team-credentials', { params: { team_id: teamId } }),
-    // Shared-account real balance (Flow credit + Shakker usable power).
+    // Shared-account real balance (Flow credit).
     sharedBalance: () => request('GET', '/api/hub/shared-balance'),
     // Shared-account status for the Accounts tab (any role) — email + flags +
     // live connection on this machine. NEVER returns the password.

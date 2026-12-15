@@ -57,25 +57,18 @@ let _lastAccountDetectAt = 0;
 // Map tabId -> { email, tier, credits, url, lastDetectAt }
 const _tabAccountMap = new Map();
 
-// Shakker bridge state — set when content_shakker.js sends SHAKKER_SYNC.
-// Restored from chrome.storage at SW wake so the popup shows correct
-// "last seen" info even right after a service worker restart.
-let _shakkerEmail = null;
 // Short-lived shared Google login request: set when the member clicks
 // "Đăng nhập tài khoản chung", consumed by content_accounts.js, then cleared.
 // Held only in SW memory (never persisted to storage).
 let _pendingGoogleLogin = null;
-let _shakkerLastSync = null;
 let _targetGoogleEmail = null;
 
 // Restore counters
 chrome.storage.local.get(
-    ["tokenCount", "lastSuccessAt", "shakkerEmail", "shakkerLastSync", "targetGoogleEmail"],
+    ["tokenCount", "lastSuccessAt", "targetGoogleEmail"],
     (data) => {
         _tokenCount = data.tokenCount || 0;
         _lastSuccessAt = data.lastSuccessAt || null;
-        _shakkerEmail = data.shakkerEmail || null;
-        _shakkerLastSync = data.shakkerLastSync || null;
         _targetGoogleEmail = data.targetGoogleEmail || null;
     }
 );
@@ -194,23 +187,6 @@ async function _bridgePost(host, path, payload) {
 // ── Tab discovery ────────────────────────────────────────────────────
 
 /**
- * Find the first shakker.ai tab open in this Chrome instance.
- * Returns the tab object or null. Used by the popup to render a
- * "shakker tab open ✓" indicator and decide whether to show the
- * "Mở Shakker.ai" button.
- */
-async function _findShakkerTab() {
-    try {
-        const tabs = await chrome.tabs.query({});
-        const matches = tabs.filter(t => t.url && t.url.includes("shakker.ai"));
-        return matches[0] || null;
-    } catch (_) {
-        return null;
-    }
-}
-
-
-/**
  * Find the most relevant labs.google / flow.google.com tab that's signed in.
  * Returns the tab object or null.
  *
@@ -320,7 +296,7 @@ async function _detectFlowAccountDetails(tab) {
                 };
 
                 let email = null;
-                let tier = "FREE";
+                let tier = "";
                 let credits = null;
 
                 // 1. Email detection from profile elements
@@ -436,7 +412,7 @@ async function _detectFlowAccountDetails(tab) {
                 } catch (_) {}
 
                 // 3b. Check DOM elements (badges, buttons, chips)
-                if (tier === "FREE") {
+                if (!tier || tier === "FREE") {
                     try {
                         const candidates = Array.from(document.querySelectorAll(
                             'header, nav, [role="banner"], [class*="badge"], [class*="tier"], [class*="chip"], [class*="pill"], button, a, div[role="button"], span'
@@ -466,7 +442,7 @@ async function _detectFlowAccountDetails(tab) {
                 }
 
                 // 3c. Credits deduction: Free tier has <= 100 credits. 500+ credits indicates Ultra/Pro subscription.
-                if (tier === "FREE" && credits !== null && credits >= 500) {
+                if ((!tier || tier === "FREE") && credits !== null && credits >= 500) {
                     tier = "ULTRA";
                 }
 
@@ -506,7 +482,7 @@ async function _detectFlowAccountDetails(tab) {
 
     const resultObj = {
         email: detectedEmail,
-        tier: detectedTier || "FREE",
+        tier: detectedTier || "",
         credits: detectedCredits,
         lastDetectAt: Date.now(),
     };
@@ -600,16 +576,44 @@ async function _doGetCookiesTask(task) {
 }
 
 
-async function _ensureFlowMintPage(tab) {
+async function _ensureFlowMintPage(tab, projectId = "") {
     if (!tab || !tab.id) return tab;
     const url = tab.url || tab.pendingUrl || "";
-    // If already on flow.google.com (dashboard or project workspace), keep it there!
-    // reCAPTCHA Enterprise is loaded natively on flow.google.com with sitekey 6LdsFiUsAAAAAIjVDZcuLhaHiDn5nnHVXVRQGeMV.
-    if (url.includes("flow.google.com")) {
+    // Already inside a project workspace: grecaptcha.enterprise loads natively here.
+    if (url.includes("flow.google.com") && url.includes("/project/")) {
         return tab;
     }
-    // If on labs.google, keep it
-    if (url.includes("labs.google")) {
+    // On bare flow.google.com dashboard (e.g. / or /u/2/?pli=1), Google Flow does NOT
+    // load grecaptcha.enterprise until a project is opened. Auto-open the project when
+    // we know a valid project_id (preserving /u/N/ multi-login prefix!).
+    if (url.includes("flow.google.com") && projectId) {
+        try {
+            const m = url.match(/https:\/\/flow\.google\.com(\/u\/\d+)?/);
+            const prefix = (m && m[1]) ? m[1] : "";
+            const targetUrl = `https://flow.google.com${prefix}/project/${projectId}`;
+            console.log("[RedOne] Flow tab is on dashboard (no grecaptcha) — opening project:", targetUrl);
+            await chrome.tabs.update(tab.id, { url: targetUrl });
+            await new Promise((resolve) => {
+                const l = (id, info) => {
+                    if (id === tab.id && info.status === "complete") {
+                        chrome.tabs.onUpdated.removeListener(l);
+                        resolve();
+                    }
+                };
+                chrome.tabs.onUpdated.addListener(l);
+                setTimeout(() => {
+                    chrome.tabs.onUpdated.removeListener(l);
+                    resolve();
+                }, 12000);
+            });
+            await new Promise(r => setTimeout(r, 1500));
+            return await chrome.tabs.get(tab.id);
+        } catch (e) {
+            console.warn("[RedOne] _ensureFlowMintPage project nav error:", e);
+        }
+        return tab;
+    }
+    if (url.includes("flow.google.com") || url.includes("labs.google")) {
         return tab;
     }
     // If on an unrelated tab, navigate to flow.google.com
@@ -640,7 +644,7 @@ async function _ensureFlowMintPage(tab) {
 // ── Task: reCAPTCHA harvest ──────────────────────────────────────────
 
 async function _doRecaptchaTask(task) {
-    const { site_key = "", action = "" } = task.payload || {};
+    const { site_key = "", action = "", project_id = "" } = task.payload || {};
     let tab = await _findLabsTab();
     if (!tab) {
         return { token: null, error: "no labs.google tab open" };
@@ -648,7 +652,7 @@ async function _doRecaptchaTask(task) {
     if (!(await _isSignedIn())) {
         return { token: null, error: "user not signed into Google" };
     }
-    tab = await _ensureFlowMintPage(tab);
+    tab = await _ensureFlowMintPage(tab, project_id);
     try {
         const results = await chrome.scripting.executeScript({
             target: { tabId: tab.id },
@@ -828,6 +832,7 @@ async function _doProxyFetchTask(task) {
     const body = (p.body === null || p.body === undefined) ? null : String(p.body);
     const responseMode = String(p.response_mode || "json"); // "json" | "text" | "arraybuffer"
     const timeoutMs = Math.max(1000, Math.min(600000, Number(p.timeout_ms) || 60000));
+    const credentials = p.credentials ? String(p.credentials) : "";
 
     if (!url) return { status: 0, error: "missing url" };
 
@@ -881,22 +886,22 @@ async function _doProxyFetchTask(task) {
                     const opts = {
                         method: s.method,
                         headers: s.headers,
-                        // Use default credentials mode = "same-origin".
-                        // Critical: forcing "include" makes CORS preflight require
-                        // `Access-Control-Allow-Credentials: true` from the target
-                        // server. aisandbox-pa.googleapis.com (cross-origin from
-                        // labs.google) does NOT return that header for our custom
-                        // headers → preflight fails → "Failed to fetch".
-                        //
-                        // With "same-origin":
-                        //   - labs.google → labs.google calls (e.g. /fx/api/auth/session,
-                        //     trpc media redirect) still send cookies (same-origin)
-                        //   - labs.google → aisandbox-pa calls omit cookies, which
-                        //     is what we want — Bearer token in Authorization header
-                        //     is the actual auth mechanism.
-                        // Matches the original Playwright FlowClient behavior exactly.
+                        // Default credentials = "same-origin" so cross-origin POSTs to
+                        // aisandbox-pa.googleapis.com don't fail CORS preflight.
+                        // FIFE media URLs (lh3.googleusercontent.com/asb/... -> lh3.google.com/rd-asb/...)
+                        // explicitly allow credentials and require Google cookies to pass Hop 1.
                         signal: ac.signal,
                     };
+                    if (s.credentials) {
+                        opts.credentials = s.credentials;
+                    } else if (
+                        s.responseMode === "arraybuffer" &&
+                        (s.url.includes("googleusercontent.com") ||
+                         s.url.includes("lh3.google.com") ||
+                         s.url.includes("fife.usercontent.google.com"))
+                    ) {
+                        opts.credentials = "include";
+                    }
                     if (bodyStr) opts.body = bodyStr;
                     const res = await fetch(s.url, opts);
                     const status = res.status;
@@ -945,7 +950,7 @@ async function _doProxyFetchTask(task) {
                 }
             },
             args: [
-                JSON.stringify({ url, method, headers, responseMode, timeoutMs }),
+                JSON.stringify({ url, method, headers, responseMode, timeoutMs, credentials }),
                 body || "",
             ],
         });
@@ -1494,7 +1499,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
             const tab = await _findLabsTab();
             const signedIn = await _isSignedIn();
-            const shakkerTab = await _findShakkerTab();
             sendResponse({
                 connected: _connected,
                 tokenCount: _tokenCount,
@@ -1502,13 +1506,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
                 hasTab: !!tab,
                 signedIn,
                 tabUrl: tab ? tab.url : null,
-                // Shakker bridge status — separate channel, independent of Flow.
-                shakker: {
-                    hasTab: !!shakkerTab,
-                    tabUrl: shakkerTab ? shakkerTab.url : null,
-                    email: _shakkerEmail,
-                    lastSync: _shakkerLastSync,
-                },
             });
         })();
         return true;
@@ -1518,38 +1515,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         _lastSuccessAt = null;
         chrome.storage.local.set({ tokenCount: 0, lastSuccessAt: null });
         sendResponse({ ok: true });
-        return true;
-    }
-    if (msg && msg.type === "SHAKKER_SYNC") {
-        // Forwarded from content_shakker.js whenever the user has shakker.ai
-        // open. Payload is the slim {user_uuid, token, email, user_id,
-        // account_id, webid} object — we forward straight to the bridge.
-        //
-        // Posted to /sync/shakker-account (NOT /api/shakker-accounts/sync)
-        // so the request bypasses the OAuth auth gate — same trust model
-        // as the Flow bridge protocol (local-only origin, no auth).
-        (async () => {
-            try {
-                let r = null;
-                for (const host of BRIDGE_HOSTS) {
-                    try {
-                        r = await _bridgePost(host, "/sync/shakker-account", msg.state || {});
-                        if (r && r.ok) break;
-                    } catch (_) { }
-                }
-                if (r && r.ok) {
-                    _shakkerEmail = (msg.state && msg.state.email) || _shakkerEmail;
-                    _shakkerLastSync = Date.now();
-                    chrome.storage.local.set({
-                        shakkerEmail: _shakkerEmail,
-                        shakkerLastSync: _shakkerLastSync,
-                    });
-                }
-                sendResponse({ ok: !!(r && r.ok), result: r });
-            } catch (e) {
-                sendResponse({ ok: false, error: String(e) });
-            }
-        })();
         return true;
     }
     // ── Shared Google account auto-login ─────────────────────────────

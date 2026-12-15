@@ -4,11 +4,13 @@ import { el, clear, toast, setLoading, icon, makeThumbnail, ensureFlowAccountOrW
 import { api } from '../api.js';
 import { tasksStore } from '../tasks_store.js';
 import { makeSelectionToolbar, attachCardCheckbox, makeRetryFailedButton, makePromptEditButton, makeItemRetryButton } from '../gallery_actions.js';
+import { openImageEditorModal, pickAndOpenLocalImageEditor } from '../image_editor_modal.js';
 
 // ── Per-form state that survives navigation (singleton, module-level) ──
 const form = {
   prompts: [''],
-  model: 'nano_banana_pro',
+  model: 'nano_banana_3',
+  imageResolution: '2k',
   aspect: '1:1',
   countPerPrompt: 1,
   concurrent: 1,
@@ -104,25 +106,6 @@ function sendImagesToI2V(taskState, idList) {
   toast(`Đã gửi ${scenes.length} ảnh sang Tạo Video (I2V)${upN ? ` (${upN} ảnh đã upscale)` : ''}`, 'success');
 }
 
-// "Gửi sang Upscale Shakker" (green button): hand the selected images to the
-// Shakker tab as local urls and switch IMMEDIATELY — the upload to Shakker runs
-// in the Upscale panel (each item shows "Đang tải lên…"), so we never block the
-// tab switch on uploads.
-function sendImagesToUpscale(taskState, idList) {
-  const byId = new Map(taskState.items.map(it => [it.id, it]));
-  const chosen = idList.map(id => byId.get(id)).filter(it => it && it.status === 'done' && it.output_path);
-  if (!chosen.length) return toast('Chọn ảnh đã xong để gửi', 'warning');
-  // Always send the ORIGINAL (output_url) to Shakker upscale — never the Flow
-  // 2K/4K, so the user re-upscales the source image, not an already-upscaled one.
-  const out = chosen.map(it => ({
-    url: it.output_url, label: (it.prompt || 'ảnh').slice(0, 40), needsUpload: true,
-  })).filter(x => x.url);
-  if (!out.length) return toast('Ảnh chưa sẵn sàng', 'warning');
-  window.__app._pendingUpscale = out;
-  window.__app.navigate('shakker');
-  toast(`Đã gửi ${out.length} ảnh sang Upscale Shakker (đang tải lên…)`, 'success');
-}
-
 export function renderImage(root) {
   applySavedDefaults();
 
@@ -132,6 +115,18 @@ export function renderImage(root) {
       el('h2', null, 'Tạo Ảnh AI'),
       el('p', null, 'Sinh ảnh bằng Nano Banana / Imagen qua Google Labs, hàng loạt + reference'),
     ),
+    el('button', {
+      type: 'button',
+      class: 'btn btn-sm btn-primary',
+      style: { marginLeft: 'auto', flexShrink: '0' },
+      title: 'Tải ảnh bất kỳ từ máy tính lên để tách nền, đổi màu vật thể, sửa bằng prompt AI hoặc nâng cấp 8K',
+      onclick: async () => {
+        if (!(await ensureFlowAccountOrWarn())) return;
+        pickAndOpenLocalImageEditor({
+          flowAccountEmail: (window.currentFlowAccount && window.currentFlowAccount.email) || null,
+        });
+      },
+    }, icon('wand', 15), 'Chỉnh sửa ảnh từ máy (AI)'),
   ));
 
   const layout = el('div', { class: 'gen-layout' });
@@ -150,9 +145,19 @@ export function renderImage(root) {
       el('div', { class: 'field-group' },
         el('label', { class: 'field-label' }, 'Model'),
         el('select', { class: 'select', id: 'img-model' },
-          el('option', { value: 'nano_banana_pro' }, 'Nano Banana Pro (mới nhất)'),
+          el('option', { value: 'nano_banana_3' }, 'Nano Banana 3 (mới)'),
           el('option', { value: 'nano_banana_2' }, 'Nano Banana 2.1'),
           el('option', { value: 'nano_banana_lite' }, 'Nano Banana 2 Lite (nhanh)'),
+          el('option', { value: 'nano_banana_pro' }, 'Nano Banana Pro (cũ)'),
+        ),
+      ),
+      el('div', { class: 'field-group', id: 'img-res-group' },
+        el('label', { class: 'field-label' }, 'Độ phân giải'),
+        el('select', { class: 'select', id: 'img-resolution' },
+          el('option', { value: '1k' }, '1K'),
+          el('option', { value: '2k' }, '2K'),
+          el('option', { value: '4k' }, '4K'),
+          el('option', { value: '8k' }, '8K'),
         ),
       ),
       el('div', { class: 'form-row' },
@@ -196,7 +201,7 @@ export function renderImage(root) {
         el('div', { class: 'dropzone', id: 'img-dropzone' },
           el('div', { class: 'dropzone-icon' }, icon('image', 22)),
           el('div', null, 'Kéo thả nhiều ảnh hoặc click'),
-          el('div', { class: 'field-help' }, 'Tùy chọn — model sẽ tham chiếu phong cách / nhân vật. Tối đa 10 ảnh.'),
+          el('div', { class: 'field-help', id: 'img-ref-help' }, 'Tùy chọn — model sẽ tham chiếu phong cách / nhân vật. Tối đa 14 ảnh (Nano Banana 3).'),
           el('input', { type: 'file', accept: 'image/*', multiple: 'true', id: 'img-ref-file', style: { display: 'none' } }),
         ),
         // Header strip: count + clear-all button. Visible only when ref
@@ -224,7 +229,24 @@ export function renderImage(root) {
   layout.appendChild(left);
 
   // Restore form select values
-  left.querySelector('#img-model').value = form.model;
+  const modelSel = left.querySelector('#img-model');
+  const resGroup = left.querySelector('#img-res-group');
+  const resSel = left.querySelector('#img-resolution');
+  const refHelp = left.querySelector('#img-ref-help');
+  modelSel.value = form.model;
+  resSel.value = ['1k', '2k', '4k', '8k'].includes(form.imageResolution) ? form.imageResolution : '2k';
+  const syncModelUI = () => {
+    form.model = modelSel.value;
+    const isNb3 = form.model === 'nano_banana_3';
+    if (refHelp) {
+      refHelp.textContent = isNb3
+        ? 'Tùy chọn — model sẽ tham chiếu phong cách / nhân vật. Tối đa 14 ảnh (Nano Banana 3).'
+        : 'Tùy chọn — model sẽ tham chiếu phong cách / nhân vật. Tối đa 10 ảnh.';
+    }
+  };
+  modelSel.addEventListener('change', syncModelUI);
+  resSel.addEventListener('change', () => { form.imageResolution = resSel.value; });
+  syncModelUI();
   left.querySelector('#img-aspect').value = form.aspect;
   left.querySelector('#img-concurrent').value = form.concurrent;
   const nameInput = left.querySelector('#img-taskname');
@@ -533,17 +555,16 @@ export function renderImage(root) {
   form.refImagePreviews.forEach(appendRefThumb);
   refreshRefHeader();
 
-  // Google Labs ImageFX caps at ~10 reference images per request.
-  // Beyond that the API rejects with cryptic errors; better to stop
-  // the user up front with a clear toast.
-  const REF_IMAGE_MAX = 10;
+  // Google Flow caps reference images at 14 for Nano Banana 3 (10 for older models).
+  const getRefMax = () => (form.model === 'nano_banana_3' ? 14 : 10);
 
   async function handleRefFiles() {
+    const refMax = getRefMax();
     const incoming = Array.from(refFi.files);
-    const room = Math.max(0, REF_IMAGE_MAX - form.refImagePreviews.length);
+    const room = Math.max(0, refMax - form.refImagePreviews.length);
 
     if (room === 0) {
-      toast(`Đã đủ ${REF_IMAGE_MAX} ảnh tham chiếu — xóa bớt trước khi thêm`, 'warning', 6000);
+      toast(`Đã đủ ${refMax} ảnh tham chiếu — xóa bớt trước khi thêm`, 'warning', 6000);
       refFi.value = '';
       return;
     }
@@ -570,7 +591,7 @@ export function renderImage(root) {
 
     if (dropped > 0) {
       toast(
-        `Chỉ nhận tối đa ${REF_IMAGE_MAX} ảnh — đã bỏ ${dropped} ảnh thừa`,
+        `Chỉ nhận tối đa ${refMax} ảnh — đã bỏ ${dropped} ảnh thừa`,
         'warning',
         6000,
       );
@@ -587,6 +608,7 @@ export function renderImage(root) {
     if (prompts.length === 0) return toast('Cần ít nhất 1 prompt', 'warning');
     if (!(await ensureFlowAccountOrWarn())) return;
     form.model = root.querySelector('#img-model').value;
+    form.imageResolution = root.querySelector('#img-resolution')?.value || '2k';
     form.aspect = root.querySelector('#img-aspect').value;
     form.countPerPrompt = parseInt(root.querySelector('#img-count').value || '1', 10);
     form.concurrent = parseInt(root.querySelector('#img-concurrent').value || '1', 10);
@@ -606,6 +628,7 @@ export function renderImage(root) {
         prompts,
         model: form.model,
         aspect_ratio: form.aspect,
+        image_resolution: form.imageResolution || '2k',
         count_per_prompt: form.countPerPrompt,
         concurrent: form.concurrent,
         reference_image_paths: form.refImagePaths.length ? form.refImagePaths : null,
@@ -713,7 +736,6 @@ export function renderImage(root) {
           await runBatchUpscale(itemIds, resolution);
         },
         onSendToI2V: async (ids) => sendImagesToI2V(taskState, ids),
-        onSendToUpscale: async (ids) => sendImagesToUpscale(taskState, ids),
         onRegen: async (ids) => {
           await api.tasks.retryItems(taskState.id, ids);
           ids.forEach(iid => tasksStore.retryItemUI(taskState.id, iid, 'pending'));
@@ -799,6 +821,21 @@ export function renderImage(root) {
         const actions = el('div', { class: 'scene-actions' },
           el('a', { href: it.output_url, download: '', class: 'btn btn-sm btn-ghost', title: 'Tải ảnh gốc' },
             icon('download', 14), 'Tải'),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-sm btn-ghost',
+            title: 'Chỉnh sửa ảnh trực tiếp bằng AI (chọn vật thể, tách nền PNG, đổi màu, sửa prompt, Upscale 8K)',
+            onclick: () => openImageEditorModal({
+              url: it.output_url,
+              path: it.output_path,
+              mediaId: it.media_id || null,
+              workflowId: it.workflow_id || null,
+              itemId: it.id,
+              aspectRatio: taskState.aspect || '16:9',
+              prompt: it.prompt || '',
+              flowAccountEmail: taskState.flow_account_email || (window.currentFlowAccount && window.currentFlowAccount.email) || null,
+            }),
+          }, icon('wand', 14), 'Sửa AI'),
         );
         if (it.upscale_status === 'done' && it.upscale_url) {
           actions.appendChild(el('a', {

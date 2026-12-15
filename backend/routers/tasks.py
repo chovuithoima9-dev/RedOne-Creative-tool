@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from ..database import db
-from ..queue_manager import queue, shakker_queue
+from ..queue_manager import queue
 from ..ws_hub import hub
 from ..config import OUTPUT_DIR, slugify_folder, TaskStatus, ItemStatus
 
@@ -28,14 +28,9 @@ router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 IMAGE_MODES = ("image", "storyboard")
 
 
-def _queue_for_mode(mode: str):
-    """Which queue a task lives on. Shakker has its own concurrent lane."""
-    return shakker_queue if (mode or "").lower() == "shakker" else queue
-
-
 def _annotate(task: dict) -> dict:
     """Add queue position + progress percent to a DB task row."""
-    pos = _queue_for_mode(task.get("mode")).position_of(task["id"])
+    pos = queue.position_of(task["id"])
     total = task.get("total_count") or 0
     done = task.get("done_count") or 0
     err = task.get("error_count") or 0
@@ -47,15 +42,12 @@ def _annotate(task: dict) -> dict:
     }
 
 
-def _merged_snapshot() -> dict:
-    """Combine the Flow + Shakker queue snapshots. `current`/`queued` stay
-    present for backward-compat; `lanes` exposes each lane separately."""
+def _queue_snapshot() -> dict:
+    """Return queue snapshot with `lanes.flow` preserved for UI compatibility."""
     a = queue.snapshot()
-    b = shakker_queue.snapshot()
     return {
-        "current": a.get("current") or b.get("current"),
-        "queued": (a.get("queued") or []) + (b.get("queued") or []),
-        "lanes": {"flow": a, "shakker": b},
+        **a,
+        "lanes": {"flow": a},
     }
 
 
@@ -65,7 +57,7 @@ async def list_tasks(limit: int = 200):
     rows = db.list_tasks(limit=limit)
     return {
         "tasks": [_annotate(r) for r in rows],
-        "queue": _merged_snapshot(),
+        "queue": _queue_snapshot(),
     }
 
 
@@ -122,12 +114,7 @@ def _reset_inflight_items(task_id: int):
 async def cancel_task(task_id: int):
     """Cancel a queued or running task (kind-agnostic). Also stops any detached
     retry/regen runner for this task (they bypass the queue)."""
-    task = db.get_task(task_id)
-    q = _queue_for_mode(task.get("mode") if task else "")
-    ok = await q.cancel(task_id)
-    if not ok:
-        other = queue if q is shakker_queue else shakker_queue
-        ok = await other.cancel(task_id)
+    ok = await queue.cancel(task_id)
     stopped_retry = await _stop_retry_runners(task_id)
     if stopped_retry:
         _reset_inflight_items(task_id)
@@ -182,11 +169,6 @@ async def _reenqueue_task(task_id: int, front: bool = False) -> dict:
         from . import image as image_mod
         runner = image_mod._process_image_task
         kind = "image"
-    elif mode == "shakker":
-        from . import shakker as shakker_mod
-        runner = shakker_mod._process_shakker_task
-        kind = "shakker"
-        enqueue_q = shakker_queue   # independent concurrent lane
     elif mode == "long_video":
         from . import long_video as lv_mod
         runner = lv_mod._run_long_video
@@ -221,11 +203,7 @@ async def pause_task(task_id: int):
     task = db.get_task(task_id)
     if not task:
         raise HTTPException(404, "Task not found")
-    q = _queue_for_mode(task.get("mode"))
-    res = await q.pause(task_id)
-    if res == "absent":
-        other = queue if q is shakker_queue else shakker_queue
-        res = await other.pause(task_id)
+    res = await queue.pause(task_id)
     # Detached retry/regen runners bypass the queue — stop them too.
     stopped_retry = await _stop_retry_runners(task_id)
     if res in ("running", "queued"):
@@ -420,8 +398,7 @@ async def update_item_prompt(item_id: int, body: UpdateItemPromptRequest):
 
     Nothing else is needed to make it take effect: _retry_items_runner re-reads
     every item with db.get_item() immediately before generating, and each
-    generator dereferences item["prompt"] from that fresh row. Shared by the
-    Shakker gallery too — its items live in the same task_items table.
+    generator dereferences item["prompt"] from that fresh row.
     """
     if not db.get_item(item_id):
         raise HTTPException(404, "Không tìm thấy item")
@@ -508,8 +485,8 @@ async def retry_items(task_id: int, body: RetryItemsRequest):
 
 @router.get("/_/queue")
 async def queue_state():
-    """Get a snapshot of both queues (Flow + Shakker lanes)."""
-    return _merged_snapshot()
+    """Get a snapshot of the task queue."""
+    return _queue_snapshot()
 
 
 def _resolve_task_folder(task: dict) -> Path | None:

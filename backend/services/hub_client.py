@@ -291,10 +291,10 @@ async def commit_result(reservation_id, status: str, *, kind: str, model: str,
 
 # ── Shared-account credentials (team) ──────────────────────────────────
 async def get_shared_credentials() -> Optional[dict]:
-    """This member's team shared account (DECRYPTED) from the Hub, or None.
+    """This member's team shared Google account (DECRYPTED) from the Hub, or None.
 
-    Shape: {google_email, google_password, shakker_token, shakker_webid,
-    has_google, has_shakker}. For auto-login only — NEVER displayed in any UI.
+    Shape: {google_email, google_password, has_google}. For auto-login only —
+    NEVER displayed in any UI.
     """
     if not is_enabled():
         return None
@@ -302,65 +302,3 @@ async def get_shared_credentials() -> Optional[dict]:
     if st == 200 and isinstance(data, dict):
         return data
     return None
-
-
-async def sync_shared_credentials() -> Optional[dict]:
-    """On login: pull the team's shared account. If a Shakker token is present,
-    write it into the local `shakker_accounts` so this member gens with the
-    shared Shakker account WITHOUT ever opening shakker.ai (token is
-    self-sufficient). Returns the creds dict (the Google email/password are
-    consumed later by the extension auto-fill, not persisted on disk here).
-    Best-effort — never raises."""
-    if not is_enabled():
-        return None
-    try:
-        creds = await get_shared_credentials()
-    except Exception as e:
-        log.debug("hub: get_shared_credentials failed: %s", e)
-        return None
-    if not creds:
-        return None
-    token = (creds.get("shakker_token") or "").strip()
-    if token:
-        try:
-            from ..database import db
-            db.upsert_shakker_account(
-                "team-shared",
-                token=token,
-                email=(creds.get("google_email") or "team-shared"),
-                webid=(creds.get("shakker_webid") or None),
-                status="OK",
-                status_msg="shared via Hub",
-            )
-            log.info("hub: synced shared Shakker token into local account")
-        except Exception as e:
-            log.warning("hub: shakker token sync failed: %s", e)
-    return creds
-
-
-_last_pushed_shakker_token: Optional[str] = None
-
-
-async def maybe_push_shared_shakker_token(token: str) -> None:
-    """Auto-share: when THIS machine's Hub user is admin/lead, push a freshly
-    captured Shakker token to the Hub as the team's shared token, so members
-    receive it on their next login — the lead does NOTHING beyond logging into
-    shakker.ai. Throttled to token changes; best-effort (never raises)."""
-    global _last_pushed_shakker_token
-    if not is_enabled():
-        return
-    token = (token or "").strip()
-    if not token or token == _last_pushed_shakker_token:
-        return
-    sess = load_session() or {}
-    if (sess.get("role") or "").lower() not in ("admin", "lead"):
-        return  # only a manager's machine seeds the shared token
-    try:
-        st, _ = await api_request("POST", "/team-credentials", json={"shakker_token": token})
-        if st == 200:
-            _last_pushed_shakker_token = token
-            log.info("hub: auto-pushed shared Shakker token to team")
-        else:
-            log.debug("hub: auto-push shakker token -> %s", st)
-    except Exception as e:
-        log.debug("hub: auto-push shakker token failed: %s", e)

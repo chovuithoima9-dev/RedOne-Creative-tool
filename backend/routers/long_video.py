@@ -27,9 +27,9 @@ router = APIRouter(prefix="/api/long-video", tags=["long_video"])
 
 class LongVideoRequest(BaseModel):
     prompts: list[str]
-    quality: str = "fast"
+    quality: str = "lite_lp"
     aspect_ratio: str = "16:9"
-    duration: int = 8                # per-scene duration: 4|6|8 (10 for omni_flash)
+    duration: int = 8                # per-scene duration: 4|6|8 (10/15 for omni_flash)
     start_image_path: Optional[str] = None
     task_name: Optional[str] = None
     flow_account_email: Optional[str] = None

@@ -252,16 +252,18 @@ class AccountTier(str, Enum):
 
 
 VIDEO_MODELS = {
-    "omni_flash": {"name": "Omni 1.1 Flash", "cost": 10},
+    "omni_flash": {"name": "Omni 1.2 Flash", "cost": 24},
+    "lite_lp": {"name": "Veo 3.1 – Lite (Miễn phí · Ultra)", "cost": 0},
     "lite": {"name": "Veo 3.1 – Lite", "cost": 5},
-    "fast": {"name": "Veo 3.1 – Fast", "cost": 10},
-    "quality": {"name": "Veo 3.1 – Quality", "cost": 100},
+    "fast": {"name": "Veo 3.1 – Fast (cũ)", "cost": 10},
+    "quality": {"name": "Veo 3.1 – Quality (cũ)", "cost": 100},
 }
 
 # NOTE: nothing reads this dict — the real model list lives in the frontend
 # dropdowns (image.js / storyboard.js) and the key→codename mapping in
 # FlowClient.IMAGE_MODEL_MAP. Kept in sync so it doesn't mislead.
 IMAGE_MODELS = {
+    "nano_banana_3": {"name": "Nano Banana 3 (mới)", "cost": 0},
     "nano_banana_pro": {"name": "Nano Banana Pro", "cost": 0},
     "nano_banana_2": {"name": "Nano Banana 2.1", "cost": 0},
     "nano_banana_2_1": {"name": "Nano Banana 2.1", "cost": 0},
@@ -315,8 +317,15 @@ def cost_for_model_key(model_key: str) -> int:
     if not model_key:
         return 10
     mk = model_key.lower()
-    # Omni Flash (key pattern abra_<mode>_<N>s): Google prices it BY DURATION
-    # (4s=7, 6s=10, 8s=12, 10s=15). Must run before the generic checks below.
+    # Omni 1.2 Flash (macaron_cookie_<mode>_<N>s[_360p]): priced by duration (HTrJv Dec 2026)
+    if mk.startswith("macaron_cookie_"):
+        import re as _re
+        _m = _re.search(r"_(\d+)s", mk)
+        _d = int(_m.group(1)) if _m else 8
+        if "_360p" in mk:
+            return {3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 8: 8, 9: 9, 10: 10, 15: 20}.get(_d, _d)
+        return {3: 9, 4: 12, 5: 15, 6: 18, 7: 21, 8: 24, 9: 27, 10: 30, 15: 60}.get(_d, _d * 3)
+    # Legacy Omni 1.1 Flash (abra_<mode>_<N>s)
     if mk.startswith("abra_"):
         import re as _re
         _m = _re.search(r"_(\d+)s", mk)
@@ -333,9 +342,9 @@ def cost_for_model_key(model_key: str) -> int:
     return 100
 
 
-# Static model keys for Veo 3.1 & Omni (Standard G-Labs / Flow batchexecute keys)
+# Static model keys for Veo 3.1 & Omni 1.2 Flash (confirmed from HTrJv Dec 2026)
 T2V_MODEL_MAP = {
-    "omni_flash": "omni_flash",
+    "omni_flash": "macaron_cookie_t2v_8s",
     "lite":       "veo_3_1_t2v_lite",
     "fast":       "veo_3_1_t2v_fast",
     "quality":    "veo_3_1_t2v_quality",
@@ -343,7 +352,7 @@ T2V_MODEL_MAP = {
 }
 
 I2V_MODEL_MAP = {
-    "omni_flash": "omni_flash",
+    "omni_flash": "macaron_cookie_i2v_8s",
     "lite":       "veo_3_1_i2v_lite",
     "fast":       "veo_3_1_i2v_fast",
     "quality":    "veo_3_1_i2v_quality",
@@ -352,7 +361,7 @@ I2V_MODEL_MAP = {
 
 # Extend video model keys
 EXTEND_MODEL_MAP = {
-    "omni_flash": "omni_flash",
+    "omni_flash": "macaron_cookie_extend_8s",
     "lite":       "veo_3_1_t2v_lite",
     "fast":       "veo_3_1_t2v_fast",
     "quality":    "veo_3_1_t2v_quality",
@@ -361,22 +370,37 @@ EXTEND_MODEL_MAP = {
 
 # Interpolation (first-frame + last-frame -> video) model keys.
 INTERPOLATION_MODEL_MAP = {
-    "omni_flash": "omni_flash",
-    "lite":       "veo_3_1_i2v_lite",
+    "omni_flash": "macaron_cookie_i2v_fl_8s",
+    "lite":       "veo_3_1_interpolation_lite",
     "fast":       "veo_3_1_i2v_fast",
     "quality":    "veo_3_1_i2v_quality",
-    "lite_lp":    "veo_3_1_i2v_lite_low_priority",
+    "lite_lp":    "veo_3_1_interpolation_lite_low_priority",
 }
 
 
-def interpolation_model_for(quality: str) -> str:
-    """Model key for first+last-frame interpolation (Loop video)."""
+def interpolation_model_for(quality: str, duration: int = 8) -> str:
+    """Model key for first+last-frame interpolation (nprQif / Loop video)."""
+    d = clamp_duration(quality, duration)
+    if quality == "omni_flash":
+        return f"macaron_cookie_i2v_fl_{d}s"
+    if quality == "lite_lp":
+        return {
+            4: "veo_3_1_i2v_s_lite_4s_fl_low_priority",
+            6: "veo_3_1_i2v_s_lite_6s_fl_low_priority",
+            8: "veo_3_1_interpolation_lite_low_priority",
+        }.get(d, "veo_3_1_interpolation_lite_low_priority")
+    if quality == "lite":
+        return {
+            4: "veo_3_1_i2v_s_lite_4s_fl",
+            6: "veo_3_1_i2v_s_lite_6s_fl",
+            8: "veo_3_1_interpolation_lite",
+        }.get(d, "veo_3_1_interpolation_lite")
     return INTERPOLATION_MODEL_MAP.get(quality, INTERPOLATION_MODEL_MAP["lite"])
 
 
 # Reference-to-Video (Ingredients / Components) model keys.
 R2V_MODEL_MAP = {
-    "omni_flash": "omni_flash",
+    "omni_flash": "macaron_cookie_r2v_8s",
     "lite":       "veo_3_1_r2v_lite",
     "fast":       "veo_3_1_r2v_fast",
     "quality":    "veo_3_1_r2v_quality",
@@ -384,13 +408,16 @@ R2V_MODEL_MAP = {
 }
 
 
-def r2v_model_for(quality: str) -> str:
+def r2v_model_for(quality: str, duration: int = 8) -> str:
     """Model key for Reference-to-Video (Ingredients / Components)."""
+    if quality == "omni_flash":
+        d = clamp_duration("omni_flash", duration)
+        return f"macaron_cookie_r2v_{d}s"
     return R2V_MODEL_MAP.get(quality, R2V_MODEL_MAP["lite"])
 
-# Allowed duration options (seconds) per model preset.
+# Allowed duration options (seconds) per model preset (confirmed from HTrJv Dec 2026).
 VIDEO_DURATIONS_BY_MODEL = {
-    "omni_flash": [4, 6, 8, 10],
+    "omni_flash": [4, 6, 8, 10, 15],
     "lite":       [4, 6, 8],
     "lite_lp":    [4, 6, 8],
     "fast":       [4, 6, 8],
@@ -418,23 +445,41 @@ VIDEO_MODEL_MAP = T2V_MODEL_MAP
 
 
 def video_model_for(quality: str, mode: str = "t2v", duration: int = 8) -> str:
-    """Pick the correct internal model key.
+    """Pick the exact Google Flow wire model key (confirmed from HTrJv Dec 2026).
 
-    - Omni Flash: duration is encoded in the key itself.
-      Pattern: `abra_<t2v|i2v>_<duration>s` (eg. `abra_t2v_10s`).
-    - Veo 3.1: static keys from T2V/I2V_MODEL_MAP. Duration is ignored
-      because we haven't captured Veo's duration-variant keys yet.
+    - Omni 1.2 Flash: `macaron_cookie_<t2v|i2v>_<N>s` (4/6/8/10/15s).
+    - Veo 3.1 Lite / Lower Priority: supports 4s, 6s, and 8s wire keys.
     """
     m = (mode or "t2v").lower()
+    d = clamp_duration(quality, duration)
     if quality == "omni_flash":
-        d = clamp_duration("omni_flash", duration)
-        # CONFIRMED from labs.google HAR: `abra_t2v_<N>s` and `abra_i2v_<N>s`
-        # are separate keys — I2V is NOT unified with T2V as previously assumed.
-        # Duration is encoded in the key. Only abra_i2v_4s was captured
-        # directly; 6s/8s/10s follow the same pattern as the T2V variants.
-        return f"abra_i2v_{d}s" if m == "i2v" else f"abra_t2v_{d}s"
+        return f"macaron_cookie_i2v_{d}s" if m == "i2v" else f"macaron_cookie_t2v_{d}s"
+    if quality == "lite_lp":
+        if m == "i2v":
+            return {
+                4: "veo_3_1_i2v_s_lite_4s_low_priority",
+                6: "veo_3_1_i2v_s_lite_6s_low_priority",
+                8: "veo_3_1_i2v_lite_low_priority",
+            }.get(d, "veo_3_1_i2v_lite_low_priority")
+        return {
+            4: "veo_3_1_t2v_lite_4s_low_priority",
+            6: "veo_3_1_t2v_lite_6s_low_priority",
+            8: "veo_3_1_t2v_lite_low_priority",
+        }.get(d, "veo_3_1_t2v_lite_low_priority")
+    if quality == "lite":
+        if m == "i2v":
+            return {
+                4: "veo_3_1_i2v_s_lite_4s",
+                6: "veo_3_1_i2v_s_lite_6s",
+                8: "veo_3_1_i2v_lite",
+            }.get(d, "veo_3_1_i2v_lite")
+        return {
+            4: "veo_3_1_t2v_lite_4s",
+            6: "veo_3_1_t2v_lite_6s",
+            8: "veo_3_1_t2v_lite",
+        }.get(d, "veo_3_1_t2v_lite")
     table = I2V_MODEL_MAP if m == "i2v" else T2V_MODEL_MAP
-    return table.get(quality, table["fast"])
+    return table.get(quality, table["lite"])
 
 
 _SLUG_INVALID_RE = None

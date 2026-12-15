@@ -86,8 +86,9 @@ def _prep_ref(src: Path) -> Path:
 async def start_storyboard(
     idea: str = Form(""),
     count: int = Form(4),
-    model: str = Form("nano_banana_pro"),      # nano_banana_pro | nano_banana_2 | imagen_4
+    model: str = Form("nano_banana_3"),        # nano_banana_3 | nano_banana_2 | nano_banana_lite | nano_banana_pro
     aspect_ratio: str = Form("16:9"),
+    image_resolution: str = Form("2k"),        # "1k" | "2k" | "4k" | "8k"
     concurrent: int = Form(4),                 # "số luồng song song"
     task_name: Optional[str] = Form(None),
     flow_account_email: Optional[str] = Form(None),
@@ -182,6 +183,8 @@ async def start_storyboard(
     extra_global = {}
     if ref_paths:
         extra_global["reference_images"] = ref_paths
+    raw_res = str(image_resolution or "2k").lower()
+    extra_global["image_resolution"] = raw_res if raw_res in ("1k", "2k", "4k", "8k") else "2k"
     if idea:
         extra_global["idea"] = idea
     extra_global = extra_global or None

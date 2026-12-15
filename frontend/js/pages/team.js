@@ -61,7 +61,7 @@ export function renderTeam(root) {
       class: 'hub-in', placeholder: 'tất cả',
       oninput: e => { state.member = e.target.value.trim(); },
     })),
-    field('Loại', pick(['', 'image', 'video', 'storyboard', 'shakker', 'upscale'],
+    field('Loại', pick(['', 'image', 'video', 'storyboard', 'upscale'],
       { '': 'Tất cả' }, '', v => { state.type = v; })),
     field('Khoảng', pick(['7', '30', '90', '365'],
       { '7': '7 ngày', '30': '30 ngày', '90': '90 ngày', '365': '1 năm' }, '30',
@@ -97,39 +97,34 @@ export function renderTeam(root) {
     usageBox.appendChild(el('div', { class: 'hub-sec' }, 'Tiêu thụ credit theo thành viên'));
     if (!rows || !rows.length) { usageBox.appendChild(el('div', { class: 'empty' }, 'Chưa có dữ liệu.')); return; }
 
-    const FLOW = 'var(--brand,#dc2626)', SHAK = 'var(--brand-2,#7c3aed)';
-    const maxTotal = Math.max(1, ...rows.map(r => r.total_credits || 0));
+    const FLOW = 'var(--brand,#dc2626)';
+    const maxTotal = Math.max(1, ...rows.map(r => r.flow_credits || r.total_credits || 0));
 
-    // Legend + stacked bars (Flow + Shakker) per member.
+    // Legend + Flow bars per member.
     usageBox.appendChild(el('div', { style: { display: 'flex', gap: '16px', margin: '4px 0 10px', fontSize: '12px' } },
       el('span', null, swatch(FLOW), 'Flow'),
-      el('span', null, swatch(SHAK), 'Shakker'),
     ));
     for (const r of rows) {
-      const total = r.total_credits || 0;
-      const flowW = (Math.max(0, r.flow_credits || 0) / maxTotal) * 100;
-      const shakW = (Math.max(0, r.shakker_credits || 0) / maxTotal) * 100;
+      const flowCredits = r.flow_credits || 0;
+      const flowW = (Math.max(0, flowCredits) / maxTotal) * 100;
       usageBox.appendChild(el('div', { class: 'hub-barrow' },
         el('div', { class: 'hub-barlabel', title: r.email }, r.name || r.email.split('@')[0]),
         el('div', { class: 'hub-bartrack' },
-          el('div', { class: 'hub-barseg', style: { width: flowW + '%', background: FLOW }, title: `Flow ${r.flow_credits || 0}` }),
-          el('div', { class: 'hub-barseg', style: { width: shakW + '%', background: SHAK }, title: `Shakker ${r.shakker_credits || 0}` }),
+          el('div', { class: 'hub-barseg', style: { width: flowW + '%', background: FLOW }, title: `Flow ${flowCredits}` }),
         ),
-        el('div', { class: 'hub-barval' }, String(total)),
+        el('div', { class: 'hub-barval' }, String(flowCredits)),
       ));
     }
 
     usageBox.appendChild(el('table', { class: 'hub-tbl', style: { marginTop: '12px' } },
       el('thead', null, el('tr', null,
-        el('th', null, 'Thành viên'), el('th', null, 'Flow'), el('th', null, 'Shakker'),
-        el('th', null, 'Tổng'), el('th', null, 'Task'), el('th', null, 'Lỗi'))),
+        el('th', null, 'Thành viên'), el('th', null, 'Flow'),
+        el('th', null, 'Task'), el('th', null, 'Lỗi'))),
       el('tbody', null, ...rows.map(r => el('tr', null,
         el('td', null,
           el('div', null, r.name || r.email.split('@')[0]),
           el('div', { class: 'hub-muted' }, r.email)),
         el('td', null, String(r.flow_credits || 0)),
-        el('td', null, String(r.shakker_credits || 0)),
-        el('td', null, String(r.total_credits || 0)),
         el('td', null, String(r.task_count || 0)),
         el('td', null, r.error_count
           ? el('span', { style: { color: 'var(--red,#e5484d)' } }, String(r.error_count))

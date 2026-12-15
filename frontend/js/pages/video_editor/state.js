@@ -2,7 +2,7 @@
 //
 // Mirrors the ORIGINAL editor's shape (Project → Track → Clip) so the layout
 // and features map 1:1, adapted to our stack: media = the user's own library
-// (Flow/Shakker outputs + uploads), render = our FFmpeg backend.
+// (Flow outputs + uploads), render = our FFmpeg backend.
 //
 // All mutations go through this module and emit events; canvas/timeline/
 // inspector subscribe and re-render. Undo/redo snapshots the whole project.

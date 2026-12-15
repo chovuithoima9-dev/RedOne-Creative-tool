@@ -7,18 +7,20 @@ import { el, clear, toast, setLoading, icon, makeThumbnail, ensureFlowAccountOrW
 import { api } from '../api.js';
 import { tasksStore } from '../tasks_store.js';
 import { makeSelectionToolbar, attachCardCheckbox, makeRetryFailedButton, makePromptEditButton, makeItemRetryButton } from '../gallery_actions.js';
+import { openImageEditorModal } from '../image_editor_modal.js';
 
 const IMAGE_MODELS = [
-  { key: 'nano_banana_pro',  label: '🍌 Nano Banana Pro' },
-  { key: 'nano_banana_2',    label: '🍌 Nano Banana 2.1' },
-  { key: 'nano_banana_lite', label: '🍌 Nano Banana 2 Lite' },
+  { key: 'nano_banana_3',    label: 'Nano Banana 3 (mới)' },
+  { key: 'nano_banana_2',    label: 'Nano Banana 2.1' },
+  { key: 'nano_banana_lite', label: 'Nano Banana 2 Lite (nhanh)' },
+  { key: 'nano_banana_pro',  label: 'Nano Banana Pro (cũ)' },
 ];
 const ASPECTS = ['1:1', '16:9', '9:16', '4:3', '3:4'];
 const DRAFT_IDEA_KEY = 'redone_storyboard_draft_idea';
 
 // Module-level state survives SPA navigation (ref File objects too; cleared on F5).
 const form = {
-  idea: '', count: 4, model: 'nano_banana_pro', aspect: '16:9', concurrent: 4,
+  idea: '', count: 4, model: 'nano_banana_3', imageResolution: '2k', aspect: '16:9', concurrent: 4,
   refs: [],   // [{ file, previewUrl, name }]
 };
 let _taskId = null;
@@ -154,8 +156,19 @@ export function renderStoryboard(root) {
       ),
       el('div', { class: 'field-group' },
         el('label', { class: 'field-label' }, 'Model gen ảnh'),
-        el('select', { class: 'select', id: 'sb2-model', onchange: (e) => { form.model = e.target.value; } },
+        el('select', { class: 'select', id: 'sb2-model', onchange: (e) => {
+          form.model = e.target.value;
+        } },
           ...IMAGE_MODELS.map(m => el('option', { value: m.key }, m.label)),
+        ),
+      ),
+      el('div', { class: 'field-group', id: 'sb2-res-group' },
+        el('label', { class: 'field-label' }, 'Độ phân giải'),
+        el('select', { class: 'select', id: 'sb2-resolution', onchange: (e) => { form.imageResolution = e.target.value; } },
+          el('option', { value: '1k' }, '1K'),
+          el('option', { value: '2k' }, '2K'),
+          el('option', { value: '4k' }, '4K'),
+          el('option', { value: '8k' }, '8K'),
         ),
       ),
       el('div', { class: 'form-row' },
@@ -211,6 +224,8 @@ export function renderStoryboard(root) {
   // Restore field values (survive navigation)
   root.querySelector('#sb2-idea').value = form.idea;
   root.querySelector('#sb2-model').value = form.model;
+  const sbResSel = root.querySelector('#sb2-resolution');
+  if (sbResSel) sbResSel.value = ['1k', '2k', '4k', '8k'].includes(form.imageResolution) ? form.imageResolution : '2k';
   root.querySelector('#sb2-aspect').value = form.aspect;
   root.querySelector('#sb2-count').value = form.count;
   root.querySelector('#sb2-concurrent').value = form.concurrent;
@@ -224,6 +239,7 @@ export function renderStoryboard(root) {
     fd.append('idea', idea);
     fd.append('count', String(form.count));
     fd.append('model', form.model);
+    fd.append('image_resolution', form.imageResolution || '2k');
     fd.append('aspect_ratio', form.aspect);
     fd.append('concurrent', String(form.concurrent));
     const targetFlowEmail = window.currentFlowAccount?.email || null;
@@ -323,26 +339,6 @@ export function renderStoryboard(root) {
     sessionStorage.setItem('inject_i2v', JSON.stringify(scenes));
     window.__app.navigate('content');
     toast(`Đã gửi ${scenes.length} cảnh sang Tạo Video (I2V)${upN ? ` (${upN} ảnh đã upscale)` : ''}`, 'success');
-  }
-
-  // Send SELECTED scenes to the Shakker Upscale tab (green button). Hands local
-  // urls over and switches IMMEDIATELY — the upload to Shakker runs in the
-  // Upscale panel (each shows "Đang tải lên…"), so we don't block the switch.
-  function sendSelectedToUpscale(idList) {
-    const t = _taskId ? tasksStore.get(_taskId) : null;
-    if (!t) return;
-    const byId = new Map(t.items.map(it => [it.id, it]));
-    const chosen = idList.map(id => byId.get(id)).filter(it => it && it.status === 'done' && it.output_path);
-    if (!chosen.length) return toast('Chọn cảnh đã hoàn thành để gửi', 'warning');
-    // Always send the ORIGINAL (output_url) to Shakker upscale — never the Flow
-    // 2K/4K, so the user re-upscales the source scene, not an upscaled one.
-    const out = chosen.map(it => ({
-      url: it.output_url, label: (it.prompt || 'cảnh').slice(0, 40), needsUpload: true,
-    })).filter(x => x.url);
-    if (!out.length) return toast('Ảnh chưa sẵn sàng', 'warning');
-    window.__app._pendingUpscale = out;
-    window.__app.navigate('shakker');
-    toast(`Đã gửi ${out.length} ảnh sang Upscale Shakker (đang tải lên…)`, 'success');
   }
 
   function renderGallery(state) {
@@ -461,7 +457,6 @@ export function renderStoryboard(root) {
         },
         onUpscale: async (ids, res) => { await runBatchUpscale(ids, res); },
         onSendToI2V: async (ids) => sendSelectedToI2V(ids),
-        onSendToUpscale: async (ids) => sendSelectedToUpscale(ids),
         onRegen: async (ids) => {
           await api.tasks.retryItems(state.id, ids);
           ids.forEach(iid => tasksStore.retryItemUI(state.id, iid, 'pending'));
@@ -525,6 +520,21 @@ export function renderStoryboard(root) {
       }
       if (it.output_url) {
         actionsRow.appendChild(el('a', { href: it.output_url, download: '', class: 'btn btn-sm btn-ghost', title: 'Tải ảnh gốc' }, icon('download', 14), 'Tải'));
+        actionsRow.appendChild(el('button', {
+          type: 'button',
+          class: 'btn btn-sm btn-ghost',
+          title: 'Chỉnh sửa trực tiếp cảnh này bằng AI (chọn vật thể, tách nền PNG, đổi màu, sửa prompt, Upscale 8K)',
+          onclick: () => openImageEditorModal({
+            url: it.output_url,
+            path: it.output_path,
+            mediaId: it.media_id || null,
+            workflowId: it.workflow_id || null,
+            itemId: it.id,
+            aspectRatio: state.aspect || form.aspect || '16:9',
+            prompt: it.prompt || '',
+            flowAccountEmail: state.flow_account_email || (window.currentFlowAccount && window.currentFlowAccount.email) || null,
+          }),
+        }, icon('wand', 14), 'Sửa AI'));
       }
       if (it.upscale_status === 'done' && it.upscale_url) {
         actionsRow.appendChild(el('a', {

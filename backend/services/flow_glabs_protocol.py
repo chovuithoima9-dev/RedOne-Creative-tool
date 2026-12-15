@@ -38,11 +38,15 @@ FLOW_RPCS = {
 # ── 2. Model Mappings ─────────────────────────────────────────────────────────
 
 IMAGE_MODELS = {
+    "nano_banana_3": "BELUGA_THINKING_MED",
     "nano_banana_pro": "GEM_PIX_2",
     "nano_banana_2": "BELUGA",
     "nano_banana_2_1": "BELUGA",
     "nano_banana_lite": "HARBOR_SEAL",
     "nano_banana_2_lite": "HARBOR_SEAL",
+    "paper_volcano": "BELUGA_THINKING_MED",
+    "paper_volcano_vertex": "PAPER_VOLCANO_VERTEX",
+    "beluga_thinking_med": "BELUGA_THINKING_MED",
     "gem_pix_2": "GEM_PIX_2",
     "beluga": "BELUGA",
     "narwhal": "BELUGA",

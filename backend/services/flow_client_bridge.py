@@ -39,8 +39,9 @@ import json
 import logging
 import random as _rand
 import re
+import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from .flow_client import (
     FlowClient,
@@ -85,6 +86,100 @@ def _map_flow_tier(paygate: Optional[str], service: Optional[str],
     return "FREE"
 
 
+def parse_nzlxg_quota(rpc_result: Any) -> Optional[dict]:
+    """Parse Google Flow BOQ `nzlxg` quota response into `{"remainingCredits": int, "tier": str}`.
+
+    Verified against live HAR & runtime captures:
+      - ULTRA (51 credits): `[51, 2, 3, 3, null, 51, [ts, ns]]` -> `rpc_result[3] == 3` (SKU ULTRA)
+      - ULTRA (5 credits):  `[5, 2, 3, 3, null, 5, [ts, ns]]`   -> `rpc_result[3] == 3` (SKU ULTRA)
+      - FREE (50 credits):  `[50, 3, 4, 1, null, 50, [ts, ns]]` -> `rpc_result[3] == 1` (SKU FREE)
+    """
+    data = rpc_result
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except Exception:
+            return None
+    if not isinstance(data, list) or not data:
+        return None
+
+    credits = int(data[0]) if isinstance(data[0], (int, float)) else 0
+    raw_str = json.dumps(data)
+    tier = "FREE"
+    if "TIER_TWO" in raw_str or "ADVANCED" in raw_str or "TIER2" in raw_str:
+        tier = "ULTRA"
+    elif len(data) >= 4 and data[3] in (1, 2, 3):
+        tier = {1: "FREE", 2: "PRO", 3: "ULTRA"}[int(data[3])]
+    elif len(data) >= 2 and data[1] == 2:
+        tier = "ULTRA"
+    elif len(data) >= 2 and data[1] == 1:
+        tier = "PRO"
+    elif credits >= 500:
+        tier = "ULTRA"
+
+    return {"remainingCredits": credits, "tier": tier}
+
+
+def _normalize_model_label(label: str) -> str:
+    """Strip emojis/punctuation and lowercase for matching Flow MODEL_CONFIG display names."""
+    cleaned = re.sub(r"[^a-zA-Z0-9.\s]+", " ", str(label or ""))
+    return re.sub(r"\s+", " ", cleaned).strip().lower()
+
+
+def parse_htrjv_image_models(rpc_result: Any) -> dict[str, str]:
+    """Parse Google Flow `HTrJv` (MODEL_CONFIG) RPC response into `{normalized_name: wire_key}`.
+
+    Protobuf field layout confirmed from live `AiSandboxAngularFrontend` (`XOb`/`ZOb`/`QOb`/`MOb`):
+      - rpc_result[0]    = tOb (model config root)
+      - tOb[5]           = image model families (field 6, list of QOb)
+      - fam[0]           = displayName (e.g. "Nano Banana 3", "Nano Banana Pro")
+      - fam[1]           = usages (field 2, list of MOb), where usage[0] is the wire key for ogiZ0b
+      - fam[3]           = family id (field 4)
+      - fam[4]           = aliases (field 5, list of [alias_str])
+    """
+    if not isinstance(rpc_result, list) or not rpc_result:
+        return {}
+    root = rpc_result[0]
+    if not isinstance(root, list) or len(root) <= 5 or not isinstance(root[5], list):
+        return {}
+
+    out: dict[str, str] = {}
+    # Process enabled families (fam[2] is truthy) before disabled/sunset ones so
+    # active aliases (e.g. Nano Banana 3 aliasing sunset Nano Banana Pro) win.
+    ordered_fams = sorted(
+        (f for f in root[5] if isinstance(f, list) and len(f) >= 2),
+        key=lambda f: 0 if (len(f) > 2 and f[2]) else 1,
+    )
+    for fam in ordered_fams:
+        display_name = fam[0] if isinstance(fam[0], str) else ""
+        usages = fam[1] if isinstance(fam[1], list) else []
+        wire_key = ""
+        for usage in usages:
+            if isinstance(usage, list) and usage and isinstance(usage[0], str) and usage[0]:
+                if "UPSAMPLER" in usage[0].upper():
+                    continue
+                wire_key = usage[0]
+                break
+        if not wire_key:
+            continue
+
+        for raw_name in (display_name, fam[3] if len(fam) > 3 and isinstance(fam[3], str) else ""):
+            norm = _normalize_model_label(raw_name)
+            if norm and norm not in out:
+                out[norm] = wire_key
+        if len(fam) > 4 and isinstance(fam[4], list):
+            for alias_entry in fam[4]:
+                alias_str = (
+                    alias_entry[0]
+                    if isinstance(alias_entry, list) and alias_entry and isinstance(alias_entry[0], str)
+                    else (alias_entry if isinstance(alias_entry, str) else "")
+                )
+                norm = _normalize_model_label(alias_str)
+                if norm and norm not in out:
+                    out[norm] = wire_key
+    return out
+
+
 class BridgeFlowClient(FlowClient):
     """FlowClient variant where every Google call goes through the
     Chrome extension bridge. See module docstring for rationale.
@@ -100,6 +195,16 @@ class BridgeFlowClient(FlowClient):
     # Key: (project_id, resolved_path, mtime, size) -> media_id
     _UPLOAD_CACHE: dict[tuple, str] = {}
     _UPLOAD_LOCKS: dict[tuple, asyncio.Lock] = {}
+    # Cached live image model catalog from HTrJv: account_email -> (fetched_ts, {norm_label: wire_key})
+    _LIVE_IMAGE_MODELS: dict[str, tuple[float, dict[str, str]]] = {}
+    _LIVE_MODELS_TTL_S: float = 1800.0
+    _COOKIE_DOMAINS: list[str] = [
+        "flow.google.com",
+        ".google.com",
+        "accounts.google.com",
+        ".labs.google",
+        ".googleusercontent.com",
+    ]
 
     def __init__(self, page=None, cookie_path: str = "", account_email: str = ""):
         # We pass page=None to the parent; everything that touches
@@ -175,17 +280,29 @@ class BridgeFlowClient(FlowClient):
             live_ua = bridge.get_user_agent()
             if live_ua:
                 self._flow_session.user_agent = live_ua
+        tab_auth_idx = bridge.get_active_auth_index(self._account_email)
+        if tab_auth_idx and tab_auth_idx != self._flow_session.auth_index:
+            log.info(
+                f"[{self._account_email}] Syncing FlowSession auth_index: "
+                f"{self._flow_session.auth_index} -> {tab_auth_idx}"
+            )
+            self._flow_session.auth_index = tab_auth_idx
+            self._flow_session.at_token = None  # force CSRF match for this /u/N/ account
         if not self._flow_session.cookie_str:
-            cookie_res = await bridge.get_cookies([
-                "flow.google.com",
-                ".google.com",
-                "accounts.google.com",
-                ".labs.google",
-            ])
-            cookies = cookie_res.get("cookies", [])
-            if cookies:
-                self._flow_session.update_cookies_from_list(cookies)
+            await self._refresh_flow_cookies(self._flow_session)
         return self._flow_session
+
+    async def _refresh_flow_cookies(self, session) -> bool:
+        """Pull fresh Google/Flow cookies from the Chrome extension into `session`."""
+        cookie_res = await bridge.get_cookies(
+            self._COOKIE_DOMAINS,
+            account_email=self._account_email,
+        )
+        cookies = cookie_res.get("cookies", []) if isinstance(cookie_res, dict) else []
+        if cookies:
+            session.update_cookies_from_list(cookies)
+            return True
+        return False
 
     async def _execute_batchexecute(
         self,
@@ -264,14 +381,7 @@ class BridgeFlowClient(FlowClient):
             # If session error (e.g. cookie expired / 401 / 400), try refreshing cookies once
             if res.get("status") in (400, 401):
                 log.info(f"[{self._account_email}] Refreshing cookies from bridge for {rpc_id}...")
-                cookie_res = await bridge.get_cookies([
-                    "flow.google.com",
-                    ".google.com",
-                    "accounts.google.com",
-                ])
-                cookies = cookie_res.get("cookies", [])
-                if cookies:
-                    session.update_cookies_from_list(cookies)
+                if await self._refresh_flow_cookies(session):
                     await session.bootstrap(force=True)
                     res = await session.execute(
                         rpc_id=rpc_id,
@@ -289,91 +399,27 @@ class BridgeFlowClient(FlowClient):
     # ── Auth / token ────────────────────────────────────────────────
 
     async def _do_get_token(self):
-        """Fetch `ya29.*` Bearer token via the extension.
+        """Authenticate for Google Flow BOQ cookie mode.
 
-        The extension's background service worker fetches
-        labs.google/fx/api/auth/session with manually-built Cookie header
-        (from chrome.cookies API), so this works regardless of whether
-        the user's tab is on labs.google or flow.google.com.
-
-        A `status == 0` reply means the extension couldn't even run the fetch —
-        almost always because the extension service worker had issues.
-        That's TRANSIENT, so we retry a few times before declaring the
-        session dead.
+        Google deprecated `labs.google/fx/api/auth/session` (HTTP 410 Gone) in favor of
+        `flow.google.com` BOQ cookie + CSRF authentication. Fast-path straight to
+        BOQ_COOKIE_AUTH whenever a live Chrome extension bridge is connected.
         """
-        log.info(f"[{self._account_email}] (bridge) fetching NextAuth session...")
-        attempts = 3
-        for attempt in range(1, attempts + 1):
-            try:
-                r = await bridge.proxy_fetch(
-                    url="https://labs.google/fx/api/auth/session",
-                    method="GET",
-                    headers={"Accept": "application/json"},
-                    response_mode="json",
-                    timeout_ms=15000,
-                    account_email=self._account_email,
-                )
-            except BridgeExtensionOfflineError as e:
-                raise SessionDeadError(self._account_email, str(e))
-
-            status = r.get("status", 0)
-            body = r.get("body")
-            err = r.get("error")
-
-            log.info(
-                f"[{self._account_email}] (bridge) auth/session response "
-                f"(attempt {attempt}/{attempts}): status={status} error={err!r} "
-                f"body_type={type(body).__name__} body_preview={str(body)[:200]!r}"
-            )
-
-            if status == 200 and isinstance(body, dict) and body.get("access_token"):
-                self._token = body["access_token"]
-                log.info(f"[{self._account_email}] (bridge) got token ya29...{self._token[-8:]}")
-                return
-
-            # status=0 → extension couldn't fetch (labs.google tab momentarily
-            # missing/discarded/navigating). TRANSIENT → wait + retry.
-            if status == 0 and attempt < attempts:
-                log.warning(
-                    f"[{self._account_email}] (bridge) auth/session transient "
-                    f"(status=0, {err or 'no detail'}) — retry {attempt}/{attempts}…"
-                )
-                await asyncio.sleep(1.0 * attempt)
-                continue
-            if status == 0:
+        if bridge.is_extension_live():
+            if not bridge.is_ready_extension_live(self._account_email) and not bridge.is_ready_extension_live():
                 raise SessionDeadError(
                     self._account_email,
-                    f"Extension không fetch được /fx/api/auth/session ({err or 'no detail'}) "
-                    f"sau {attempts} lần thử. Kiểm tra: chrome://extensions có 'RedOne Auth Helper' "
-                    "+ popup 3 dòng xanh + tab flow.google.com đang mở, đã đăng nhập.",
+                    "Chưa thấy tab flow.google.com đã đăng nhập trong Chrome. "
+                    "Mở https://flow.google.com, đăng nhập Google rồi thử lại.",
                 )
+            self._token = "BOQ_COOKIE_AUTH"
+            return
 
-            # 200 OK but no access_token = page returned but user signed out.
-            # 404 = labs.google has no NextAuth session for current Chrome user (normal on flow.google.com).
-            if status == 404 or (status == 200 and not (isinstance(body, dict) and body.get("access_token"))):
-                if bridge.is_extension_live():
-                    log.info(
-                        f"[{self._account_email}] (bridge) NextAuth session not present on labs.google, "
-                        "but Chrome extension bridge is live on flow.google.com. Proceeding with BOQ cookie auth."
-                    )
-                    self._token = "BOQ_COOKIE_AUTH"
-                    return
-                raise SessionDeadError(
-                    self._account_email,
-                    "Chưa đăng nhập Google trong Chrome thật. "
-                    "Mở tab https://flow.google.com trong Chrome thật, "
-                    "click Sign in, chọn account Google. Sau đó retry task.",
-                )
-
-            log.error(f"[{self._account_email}] (bridge) token fetch failed: HTTP {status} {body}")
-            if bridge.is_extension_live():
-                log.info(f"[{self._account_email}] (bridge) Fallback to BOQ cookie auth.")
-                self._token = "BOQ_COOKIE_AUTH"
-                return
-            raise SessionDeadError(
-                self._account_email,
-                f"Không lấy được session token (HTTP {status}, error: {err}). Login lại trong Chrome.",
-            )
+        raise SessionDeadError(
+            self._account_email,
+            "Extension 'RedOne Auth Helper' chưa kết nối. Mở Chrome có cài extension "
+            "+ tab flow.google.com đã đăng nhập rồi thử lại.",
+        )
 
     async def renew_token(self, bad_token: Optional[str] = None):
         """Force a fresh /fx/api/auth/session."""
@@ -526,22 +572,65 @@ class BridgeFlowClient(FlowClient):
 
     FLOW_RECAPTCHA_SITE_KEY = "6LdsFiUsAAAAAIjVDZcuLhaHiDn5nnHVXVRQGeMV"
 
-    async def preflight_session(self) -> None:
+    async def _persist_verified_quota(self, quota: dict) -> None:
+        """Persist authoritative `nzlxg` tier & credits to bridge cache, DB, and WS clients."""
+        email = (self._account_email or "").strip().lower()
+        tier = str(quota.get("tier") or "FREE").upper()
+        credits = quota.get("remainingCredits")
+        if not email or tier not in ("ULTRA", "PRO", "FREE"):
+            return
+        try:
+            bridge.set_verified_account_quota(
+                email,
+                tier,
+                int(credits) if isinstance(credits, (int, float)) else None,
+            )
+        except Exception:
+            pass
+        try:
+            from ..database import db
+            from ..ws_hub import hub
+            acc = db.get_account_by_email(email)
+            if not acc:
+                return
+            updates: dict[str, Any] = {}
+            if (acc.get("tier") or "").upper() != tier:
+                updates["tier"] = tier
+            if isinstance(credits, (int, float)) and acc.get("credit") != int(credits):
+                updates["credit"] = int(credits)
+            if updates:
+                db.update_account(acc["id"], **updates)
+                await hub.broadcast("account_updated", {
+                    "id": acc["id"],
+                    "email": email,
+                    "tier": updates.get("tier", acc.get("tier")),
+                    "credit": updates.get("credit", acc.get("credit")),
+                    "enabled": bool(acc.get("enabled")),
+                })
+        except Exception as e:
+            log.debug(f"[{email}] persist verified quota skipped: {e}")
+
+    async def preflight_session(self) -> Optional[dict]:
         """Execute preflight RPC `nzlxg` matching Google Flow Angular frontend.
-        Google Flow sends nzlxg before every generation RPC to verify quota
-        and establish session affinity (af.httprm).
+        Also parses & persists authoritative quota/tier (ULTRA/PRO/FREE).
         """
         try:
             source_path = f"/project/{self.project_id}" if self.project_id else "/"
             log.info(f"[{self._account_email}] (BOQ) preflight session (nzlxg) for project={self.project_id}...")
-            await self._execute_batchexecute(
+            r = await self._execute_batchexecute(
                 rpc_id="nzlxg",
                 inner_payload=[],
                 source_path=source_path,
                 timeout_ms=15000,
             )
+            if r.get("status") == 200 and not r.get("error"):
+                quota = parse_nzlxg_quota(r.get("rpc_result"))
+                if quota:
+                    await self._persist_verified_quota(quota)
+                    return quota
         except Exception as e:
             log.warning(f"[{self._account_email}] (BOQ) preflight nzlxg warning: {e}")
+        return None
 
     async def get_recaptcha_token(self, action: str = "VIDEO_GENERATION") -> str:
         """Harvest reCAPTCHA token from the user's real Chrome using Google Flow's official sitekey."""
@@ -551,6 +640,7 @@ class BridgeFlowClient(FlowClient):
                 site_key=self.FLOW_RECAPTCHA_SITE_KEY,
                 action=action,
                 account_email=self._account_email,
+                project_id=self.project_id or "",
             )
         except BridgeExtensionOfflineError as e:
             log.warning(f"(bridge) reCAPTCHA: {e}")
@@ -628,35 +718,16 @@ class BridgeFlowClient(FlowClient):
                     return {"remainingCredits": ext_credits, "tier": ext_tier}
                 return {"error": f"HTTP {status}: {err}"}
 
-            # nzlxg response: [totalCredits, paygateTierCode, ?, ?, null, totalCredits]
-            # Example: [21214, 2, 3, 3, null, 21214] where 2 = PAYGATE_TIER_TWO (ULTRA)
-            if isinstance(rpc_result, str):
-                try:
-                    rpc_result = json.loads(rpc_result)
-                except Exception:
-                    pass
-
-            if isinstance(rpc_result, list) and len(rpc_result) >= 1:
-                credits = rpc_result[0] if isinstance(rpc_result[0], (int, float)) else 0
-
-                tier = "FREE"
-                raw_str = json.dumps(rpc_result) if rpc_result else ""
-                if "TIER_TWO" in raw_str or "ADVANCED" in raw_str or "TIER2" in raw_str:
-                    tier = "ULTRA"
-                elif len(rpc_result) >= 2 and rpc_result[1] == 2:
-                    tier = "ULTRA"
-                elif len(rpc_result) >= 2 and rpc_result[1] == 1:
-                    tier = "PRO"
-                elif credits >= 500:
-                    # Free tier never exceeds 100 credits. >= 500 credits indicates paid Ultra/Pro subscription.
-                    tier = "ULTRA"
-
-                # Check if tab DOM explicitly detected ULTRA badge
-                ext_tier = bridge.get_active_account_tier()
-                if ext_tier in ("ULTRA", "PRO"):
-                    tier = ext_tier
-
-                return {"remainingCredits": int(credits), "tier": tier}
+            quota = parse_nzlxg_quota(rpc_result)
+            if quota:
+                # Authoritative `nzlxg` response (especially SKU at index 3) wins.
+                # Only fall back to extension DOM badge if nzlxg said FREE while DOM explicitly saw ULTRA/PRO.
+                if quota["tier"] == "FREE":
+                    ext_tier = bridge.get_active_account_tier()
+                    if ext_tier in ("ULTRA", "PRO"):
+                        quota["tier"] = ext_tier
+                await self._persist_verified_quota(quota)
+                return quota
             log.warning(f"(bridge) check_credits: unexpected result: {rpc_result}")
             return {"error": "Unexpected credits response format"}
         except Exception as e:
@@ -695,6 +766,161 @@ class BridgeFlowClient(FlowClient):
         except Exception as e:
             log.warning(f"[{self._account_email}] fetch_user_projects failed: {e}")
         return []
+
+    async def list_flow_projects(self, limit: int = 21) -> list[dict]:
+        """List Google Flow projects with names and cover thumbnails via BOQ RPC `UpteDb`."""
+        try:
+            active_p = bridge.get_active_project_id(self._account_email)
+            source_path = (
+                f"/project/{active_p}"
+                if (active_p and active_p not in BridgeFlowClient._FAILED_PROJECT_IDS)
+                else "/"
+            )
+            r = await self._execute_batchexecute(
+                rpc_id="UpteDb",
+                inner_payload=["projects/*", max(1, min(limit, 40)), None, 3, None, None, [1]],
+                source_path=source_path,
+                timeout_ms=20000,
+            )
+            rpc_result = r.get("rpc_result")
+            if not isinstance(rpc_result, list) or not rpc_result or not isinstance(rpc_result[0], list):
+                return []
+            out: list[dict] = []
+            for item in rpc_result[0]:
+                if not isinstance(item, list) or not item or not isinstance(item[0], str):
+                    continue
+                pid = item[0]
+                if len(pid) != 36:
+                    continue
+                meta = item[1] if len(item) > 1 and isinstance(item[1], list) else []
+                name = str(meta[0]) if meta and isinstance(meta[0], str) else f"Project {pid[:8]}"
+                ts = 0
+                if len(meta) > 2 and isinstance(meta[2], list) and meta[2] and isinstance(meta[2][0], (int, float)):
+                    ts = int(meta[2][0])
+                thumb = meta[3] if len(meta) > 3 and isinstance(meta[3], str) and meta[3].startswith("http") else None
+                out.append({
+                    "id": pid,
+                    "name": name,
+                    "ts": ts,
+                    "thumb_url": thumb,
+                    "is_active": pid == active_p,
+                })
+            return out
+        except Exception as e:
+            log.warning(f"[{self._account_email}] list_flow_projects failed: {e}")
+            return []
+
+    @staticmethod
+    def _extract_flow_images_from_zzl0ze(rpc_result: Any, fallback_project_id: str = "") -> list[dict]:
+        """Recursively extract image media entries from a BOQ `Zzl0ze` project response.
+
+        Distinguishes images from videos/voices using verified protobuf layout:
+          - Image entry: `[uuid, proj, wf, None, None, meta_list, img_blk_list]` (slot 6 is list)
+          - Video entry: slot 6 is None, slot 7 is list
+          - Voice entry: `[id, 3, name, ...]` with `.wav` URL
+        """
+        uuid_re = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+        found: dict[str, dict] = {}
+
+        def _record(entry: list, title_hint: str = "") -> None:
+            if len(entry) < 7 or not isinstance(entry[0], str) or not uuid_re.match(entry[0]):
+                return
+            img_blk = entry[6]
+            if not isinstance(img_blk, list):
+                return
+            if len(entry) > 7 and isinstance(entry[7], list) and not img_blk:
+                return
+            mid = entry[0]
+            proj_id = entry[1] if isinstance(entry[1], str) else fallback_project_id
+            wf_id = entry[2] if isinstance(entry[2], str) else None
+            meta = entry[5] if isinstance(entry[5], list) else []
+
+            ts = 0
+            if meta and isinstance(meta[0], list) and meta[0] and isinstance(meta[0][0], (int, float)):
+                ts = int(meta[0][0])
+
+            dl_url = meta[10] if len(meta) > 10 and isinstance(meta[10], str) and meta[10].startswith("http") else None
+            prompt = title_hint or ""
+            width, height = 0, 0
+            if len(img_blk) > 0 and isinstance(img_blk[0], list):
+                gen = img_blk[0]
+                if not prompt and len(gen) > 7 and isinstance(gen[7], str) and gen[7].strip():
+                    prompt = gen[7].strip()
+                if not dl_url and len(gen) > 13 and isinstance(gen[13], str) and gen[13].startswith("http"):
+                    dl_url = gen[13]
+            if not dl_url and len(img_blk) > 5 and isinstance(img_blk[5], list) and img_blk[5]:
+                if isinstance(img_blk[5][0], str) and img_blk[5][0].startswith("http"):
+                    dl_url = img_blk[5][0]
+            if len(img_blk) > 2 and isinstance(img_blk[2], list) and len(img_blk[2]) >= 2:
+                if isinstance(img_blk[2][0], (int, float)) and isinstance(img_blk[2][1], (int, float)):
+                    width, height = int(img_blk[2][0]), int(img_blk[2][1])
+
+            prev = found.get(mid)
+            if prev is None or (dl_url and not prev.get("download_url")) or (prompt and not prev.get("prompt")):
+                found[mid] = {
+                    "media_id": mid,
+                    "project_id": proj_id,
+                    "workflow_id": wf_id,
+                    "name": (prompt or f"Flow {mid[:8]}")[:80],
+                    "prompt": prompt,
+                    "download_url": dl_url,
+                    "width": width,
+                    "height": height,
+                    "ts": ts,
+                }
+
+        def _walk(node: Any, depth: int = 0) -> None:
+            if depth > 10 or not isinstance(node, list) or not node:
+                return
+            if (
+                len(node) >= 4
+                and isinstance(node[0], str)
+                and uuid_re.match(node[0])
+                and isinstance(node[1], int)
+                and isinstance(node[3], list)
+            ):
+                if node[1] == 1:
+                    title = node[2] if isinstance(node[2], str) else ""
+                    _record(node[3], title_hint=title)
+                return
+            if (
+                len(node) >= 7
+                and isinstance(node[0], str)
+                and uuid_re.match(node[0])
+                and isinstance(node[5], list)
+                and isinstance(node[6], list)
+            ):
+                _record(node)
+                return
+            for child in node:
+                if isinstance(child, list):
+                    _walk(child, depth + 1)
+
+        _walk(rpc_result)
+        return sorted(found.values(), key=lambda x: x.get("ts") or 0, reverse=True)
+
+    async def list_flow_project_images(self, project_id: Optional[str] = None) -> list[dict]:
+        """List existing images in a Google Flow project via BOQ RPC `Zzl0ze`."""
+        pid = (project_id or "").strip() or await self.ensure_project_id()
+        if not pid:
+            return []
+        try:
+            r = await self._execute_batchexecute(
+                rpc_id="Zzl0ze",
+                inner_payload=[f"projects/{pid}", None, None, None, [1]],
+                source_path=f"/project/{pid}",
+                timeout_ms=25000,
+            )
+            rpc_result = r.get("rpc_result")
+            if r.get("status") != 200 or r.get("error") or rpc_result is None:
+                log.warning(f"[{self._account_email}] Zzl0ze failed for project={pid}: status={r.get('status')} err={r.get('error')}")
+                return []
+            images = self._extract_flow_images_from_zzl0ze(rpc_result, fallback_project_id=pid)
+            log.info(f"[{self._account_email}] Zzl0ze project={pid}: extracted {len(images)} images")
+            return images
+        except Exception as e:
+            log.warning(f"[{self._account_email}] list_flow_project_images failed: {e}")
+            return []
 
     async def create_project(self, display_name: str = "Flow Project") -> Optional[str]:
         """Create a new Google Flow project via jHPbke RPC (G-Labs architecture)."""
@@ -910,13 +1136,17 @@ class BridgeFlowClient(FlowClient):
 
     # ── Image gen (BOQ batchexecute `ogiZ0b`) ────────────────────────
 
-    # Model name mapping for batchexecute (may differ from REST API)
+    # Model name mapping for batchexecute (fallback when live HTrJv lookup is unavailable)
     BOQ_IMAGE_MODEL_MAP = {
+        "nano_banana_3": "BELUGA_THINKING_MED",
         "nano_banana_pro": "GEM_PIX_2",
         "nano_banana_2": "BELUGA",
         "nano_banana_2_1": "BELUGA",
         "nano_banana_lite": "HARBOR_SEAL",
         "nano_banana_2_lite": "HARBOR_SEAL",
+        "paper_volcano": "BELUGA_THINKING_MED",
+        "paper_volcano_vertex": "PAPER_VOLCANO_VERTEX",
+        "beluga_thinking_med": "BELUGA_THINKING_MED",
         "beluga": "BELUGA",
         "harbor_seal": "HARBOR_SEAL",
         "narwhal": "BELUGA",
@@ -926,6 +1156,51 @@ class BridgeFlowClient(FlowClient):
         "imagen_3": "IMAGEN_3",
         "imagen_3_fast": "IMAGEN_3_FAST",
     }
+
+    _LIVE_MODEL_DISPLAY_TARGETS: dict[str, tuple[str, ...]] = {
+        "nano_banana_3": ("nano banana 3",),
+        "nano_banana_pro": ("nano banana pro",),
+        "nano_banana_2": ("nano banana 2.1", "nano banana 2"),
+        "nano_banana_2_1": ("nano banana 2.1",),
+        "nano_banana_lite": ("nano banana 2 lite", "nano banana lite"),
+        "nano_banana_2_lite": ("nano banana 2 lite",),
+    }
+
+    async def _resolve_live_image_model(self, m_key_lower: str) -> Optional[str]:
+        """Query Google Flow's live MODEL_CONFIG (`HTrJv`) once per account and resolve
+        the exact wire key for `m_key_lower` (prevents breakages when Google rotates
+        codenames like Nano Banana 3 -> PAPER_VOLCANO_VERTEX / etc.)."""
+        targets = self._LIVE_MODEL_DISPLAY_TARGETS.get(m_key_lower)
+        if not targets:
+            return None
+
+        acct = (self._account_email or "").lower()
+        cached = BridgeFlowClient._LIVE_IMAGE_MODELS.get(acct)
+        now = time.time()
+        live_map: dict[str, str]
+        if cached and (now - cached[0]) < BridgeFlowClient._LIVE_MODELS_TTL_S:
+            live_map = cached[1]
+        else:
+            live_map = {}
+            try:
+                r = await self._execute_batchexecute(
+                    rpc_id="HTrJv",
+                    inner_payload=[],
+                    source_path="/",
+                    timeout_ms=15000,
+                )
+                if r.get("status") == 200 and r.get("rpc_result") is not None:
+                    live_map = parse_htrjv_image_models(r["rpc_result"])
+                    if live_map:
+                        log.info(f"[{self._account_email}] Live HTrJv image models: {live_map}")
+                        BridgeFlowClient._LIVE_IMAGE_MODELS[acct] = (now, live_map)
+            except Exception as e:
+                log.debug(f"[{self._account_email}] HTrJv model lookup skipped: {e}")
+
+        for target in targets:
+            if target in live_map:
+                return live_map[target]
+        return None
 
     # Aspect ratio → numeric code used in batchexecute (_.PI & _.HSa in Google bundle)
     # SQUARE: 1, PORTRAIT (9:16): 2, LANDSCAPE (16:9): 3, PORTRAIT_3_4: 4, LANDSCAPE_4_3: 5
@@ -940,15 +1215,18 @@ class BridgeFlowClient(FlowClient):
     async def generate_image(
         self,
         prompt: str,
-        model_key: str = "nano_banana_pro",
+        model_key: str = "nano_banana_3",
         aspect_ratio: str = "1:1",
         reference_images: list[str] | None = None,
         seed: int | None = None,
         candidate_count: int = 1,
+        image_resolution: str = "1k",
+        thinking_level: int | None = None,
     ) -> dict:
-        """Generate an image using BOQ batchexecute RPC `ogiZ0b`.
+        """Generate an image using Google Flow's new async BOQ RPC `Z9cAtf` + `iFxMud` polling.
 
-        Supports text-to-image and image-to-image (reference images).
+        Supports text-to-image, reference images (up to 14 on Nano Banana 3),
+        and native 1K / 2K resolution on `BELUGA_THINKING_MED`.
         Returns dict with keys: media_id, download_url, seed, width, height
         """
         import random as _rand
@@ -973,68 +1251,71 @@ class BridgeFlowClient(FlowClient):
         reference_images = resolved_refs
 
         m_key_lower = model_key.lower() if isinstance(model_key, str) else ""
-        model_name = self.BOQ_IMAGE_MODEL_MAP.get(
+        live_model = await self._resolve_live_image_model(m_key_lower)
+        model_name = live_model or self.BOQ_IMAGE_MODEL_MAP.get(
             m_key_lower,
-            model_key if model_key in ("GEM_PIX_2", "BELUGA", "HARBOR_SEAL", "IMAGEN_3_5", "IMAGEN_3", "IMAGEN_3_FAST") else "GEM_PIX_2"
+            model_key if model_key in (
+                "BELUGA_THINKING_MED", "BELUGA_THINKING_LOW", "BELUGA_THINKING_HIGH",
+                "PAPER_VOLCANO_VERTEX", "PAPER_VOLCANO", "GEM_PIX_2", "BELUGA",
+                "HARBOR_SEAL", "IMAGEN_3_5", "IMAGEN_3", "IMAGEN_3_FAST",
+            ) else "BELUGA_THINKING_MED"
         )
         if model_name == "NARWHAL":
             model_name = "BELUGA"
         ar_code = self.BOQ_ASPECT_RATIO_MAP.get(aspect_ratio, 3)
+        res_code = 2 if str(image_resolution or "1k").lower() == "2k" else 1
 
         # Preflight session to match Google Flow Angular frontend (nzlxg)
         await self.preflight_session()
 
-        # reCAPTCHA token will be minted INLINE by the extension inside the
-        # same executeScript call that sends batchexecute — prevents Google's
-        # UNUSUAL_ACTIVITY detection from context mismatch. Use placeholder.
         RECAPTCHA_PLACEHOLDER = "__MINT_RECAPTCHA__"
 
-        # Build batch UUIDs
-        batch_uuid = str(_uuid.uuid4()).upper()
-        op_uuid = str(_uuid.uuid4()).upper()
-
-        # Build reference images array for index 2
-        # Format from HAR: [["<media_id>", null, null, null, 1], ...]
+        # Build reference images array for index 2: [["<media_id>", null, null, null, 1], ...]
         ref_arr = None
         if reference_images:
             ref_arr = [[ref_id, None, None, None, 1] for ref_id in reference_images]
 
-        client_ctx = [
-            None, 22, None, None, None,
-            self.project_id,
-            None, None, None, None,
-            [RECAPTCHA_PLACEHOLDER, 1],
-        ]
         prompt_arr = [[[prompt]]]
-
-        # Build candidates matching Google Flow Angular frontend batch format
-        # RedOne processes 1 image per task item, so we generate 1 candidate by default.
-        candidates = []
         count = max(1, min(candidate_count, 4))
-        for i in range(count):
-            c_seed = seed if i == 0 else _rand.randint(100000000, 2147483647)
-            c_batch = batch_uuid if i == 0 else str(_uuid.uuid4()).upper()
-            c_op = op_uuid if i == 0 else str(_uuid.uuid4()).upper()
-            candidates.append([
-                None, None, ref_arr, c_seed, ar_code, model_name, None,
-                client_ctx,
-                prompt_arr,
-                None, None, None,
-                c_batch, c_op,
-            ])
 
-        inner_payload = [
-            None,
-            candidates,
-            1,
-            client_ctx,
-            [str(_uuid.uuid4()).upper()],
-        ]
+        def _build_payload(curr_res_code: int, first_seed: int) -> list:
+            ctx = [
+                None, 22, None, None, None,
+                self.project_id,
+                None, None, None, None,
+                [RECAPTCHA_PLACEHOLDER, 1],
+            ]
+            cands = []
+            for i in range(count):
+                c_seed = first_seed if i == 0 else _rand.randint(100000000, 2147483647)
+                c_batch = str(_uuid.uuid4()).upper()
+                c_op = str(_uuid.uuid4()).upper()
+                cand: list = [
+                    None, None, ref_arr, c_seed, ar_code, model_name, None,
+                    ctx,
+                    prompt_arr,
+                    None, None, None,
+                    c_batch, c_op,
+                ]
+                # Exact Z9cAtf wire layout verified from flow.google.com.har (Dec 2026):
+                # - BELUGA_THINKING_MED (Nano Banana 3): [..., thinking_level, null, null, res_code(1=1K, 2=2K)]
+                # - BELUGA (Nano Banana 2.1):            [..., thinking_level(4=high)]
+                # - HARBOR_SEAL / others:                14 elements
+                if model_name == "BELUGA_THINKING_MED":
+                    t_lvl = thinking_level if thinking_level is not None else 3
+                    cand.extend([t_lvl, None, None, curr_res_code])
+                elif model_name == "BELUGA":
+                    t_lvl = thinking_level if thinking_level is not None else 4
+                    cand.append(t_lvl)
+                cands.append(cand)
+            return [cands, None, ctx, [str(_uuid.uuid4()).upper()]]
 
+        inner_payload = _build_payload(res_code, seed)
         source_path = f"/project/{self.project_id}"
 
         log.info(
-            f"[{self._account_email}] (BOQ) Generating image: model={model_name}, "
+            f"[{self._account_email}] (BOQ Z9cAtf) Generating image: model={model_name}, "
+            f"res={'2K' if res_code == 2 and model_name == 'BELUGA_THINKING_MED' else '1K'}, "
             f"seed={seed}, refs={len(reference_images or [])}, project={self.project_id}"
         )
 
@@ -1043,25 +1324,14 @@ class BridgeFlowClient(FlowClient):
         for attempt in range(5):
             if attempt > 0:
                 await asyncio.sleep(_rand.uniform(1.5, 3.0))
-                # Re-preflight session; token will be re-minted inline by extension
                 await self.preflight_session()
-                new_ctx = [
-                    None, 22, None, None, None,
-                    self.project_id,
-                    None, None, None, None,
-                    [RECAPTCHA_PLACEHOLDER, 1],
-                ]
-                inner_payload[3] = new_ctx
-                for cand in inner_payload[1]:
-                    cand[7] = new_ctx
-                    cand[3] = _rand.randint(100000000, 2147483647)
-                    cand[12] = str(_uuid.uuid4()).upper()
-                    cand[13] = str(_uuid.uuid4()).upper()
-                inner_payload[4] = [str(_uuid.uuid4()).upper()]
+                seed = _rand.randint(100000000, 2147483647)
+                inner_payload = _build_payload(res_code, seed)
+                source_path = f"/project/{self.project_id}"
 
             try:
                 r = await self._execute_batchexecute(
-                    rpc_id="ogiZ0b",
+                    rpc_id="Z9cAtf",
                     inner_payload=inner_payload,
                     source_path=source_path,
                     timeout_ms=120000,
@@ -1070,7 +1340,7 @@ class BridgeFlowClient(FlowClient):
             except BridgeExtensionOfflineError as e:
                 raise ValueError(str(e))
             except BridgeTimeoutError as e:
-                log.warning(f"(BOQ) ogiZ0b attempt {attempt + 1} timeout: {e}")
+                log.warning(f"(BOQ) Z9cAtf attempt {attempt + 1} timeout: {e}")
                 if attempt < 4:
                     continue
                 raise ValueError(str(e))
@@ -1078,6 +1348,17 @@ class BridgeFlowClient(FlowClient):
             status = r.get("status", 0)
             err = r.get("error")
             rpc_result = r.get("rpc_result")
+
+            # Free-tier accounts allow Nano Banana 3 at 1K but deny 2K -> auto-downgrade once.
+            if err and "PUBLIC_ERROR_MODEL_ACCESS_DENIED" in str(err):
+                if model_name == "BELUGA_THINKING_MED" and res_code == 2:
+                    log.warning(
+                        f"[{self._account_email}] Nano Banana 3 2K denied (Free tier?) — "
+                        "auto-downgrading to 1K and retrying..."
+                    )
+                    res_code = 1
+                    continue
+                raise ValueError(f"Tài khoản hiện tại không có quyền dùng model {model_name} ({err})")
 
             if status == 400 or (err and ("PROJECT_NOT_FOUND" in str(err) or "[5," in str(err) or "[5]" in str(err) or "UNUSUAL_ACTIVITY" in str(err) or "[7," in str(err) or "[7]" in str(err) or "PERMISSION_DENIED" in str(err))):
                 log.warning(f"[{self._account_email}] Project rejected (HTTP {status}, {err}). Auto-recovering...")
@@ -1089,20 +1370,25 @@ class BridgeFlowClient(FlowClient):
                 raise ValueError(f"batchexecute HTTP {status}: {err}")
 
             if err and status == 0:
-                log.warning(f"(BOQ) ogiZ0b attempt {attempt + 1} error: {err}")
+                log.warning(f"(BOQ) Z9cAtf attempt {attempt + 1} error: {err}")
+                if "grecaptcha not ready" in str(err) and attempt >= 1:
+                    raise ValueError(
+                        "Tab flow.google.com chưa mở vào một Dự án (grecaptcha chưa tải). "
+                        "Hãy bấm mở 1 dự án bất kỳ trong tab flow.google.com trên Chrome rồi thử lại."
+                    )
                 if attempt < 4:
                     continue
                 raise ValueError(f"batchexecute error: {err}")
 
             if status != 200:
                 err_text = r.get("body_text", err or "")
-                log.warning(f"(BOQ) ogiZ0b HTTP {status}: {err_text[:200]}")
+                log.warning(f"(BOQ) Z9cAtf HTTP {status}: {err_text[:200]}")
                 if attempt < 4:
                     continue
                 raise ValueError(f"batchexecute HTTP {status}: {err_text[:200]}")
 
             if err:
-                log.warning(f"(BOQ) ogiZ0b attempt {attempt + 1} RPC error: {err}")
+                log.warning(f"(BOQ) Z9cAtf attempt {attempt + 1} RPC error: {err}")
                 if "QUOTA_REACHED" in str(err) or "PER_MODEL_DAILY_QUOTA" in str(err):
                     raise ValueError(f"Google RPC error: {err}")
                 if attempt < 4:
@@ -1111,7 +1397,7 @@ class BridgeFlowClient(FlowClient):
                 raise ValueError(f"Google RPC error: {err}")
 
             if rpc_result is None:
-                log.warning(f"(BOQ) ogiZ0b attempt {attempt + 1}: no rpc_result in response")
+                log.warning(f"(BOQ) Z9cAtf attempt {attempt + 1}: no rpc_result in response")
                 if attempt < 4:
                     continue
                 raise ValueError("No RPC result in batchexecute response")
@@ -1126,69 +1412,442 @@ class BridgeFlowClient(FlowClient):
         else:
             raise ValueError("Image gen failed after 5 attempts")
 
-        # Parse BOQ response
-        return self._extract_boq_image_result(result, seed)
+        # Z9cAtf is async (returns status [6] queued + media_id). If it already completed
+        # synchronously (status [3] + URL), return directly; otherwise poll iFxMud.
+        parsed = self._parse_boq_media_entry(
+            result[0][0] if isinstance(result, list) and result and isinstance(result[0], list) and result[0] else None,
+            seed=seed,
+        )
+        if parsed and parsed.get("download_url") and parsed.get("status_code") in (None, 3):
+            self._record_success()
+            return parsed
+
+        media_id = (parsed or {}).get("media_id")
+        if not media_id:
+            raise ValueError(f"Z9cAtf không trả về media_id: {str(result)[:300]}")
+        log.info(f"[{self._account_email}] (BOQ Z9cAtf) Queued media_id={media_id} — polling iFxMud...")
+        return await self._poll_media_ifxmud(media_id, seed=seed, timeout_s=180.0, poll_interval_s=1.5)
+
+    def _parse_boq_media_entry(self, entry: Any, seed: int = 0) -> Optional[dict]:
+        """Parse one BOQ media entry returned by `Z9cAtf`, `LcEY2c`, `iFxMud`, or `as29s`."""
+        if not isinstance(entry, list) or not entry or not isinstance(entry[0], str):
+            return None
+        media_id = entry[0]
+        workflow_id = entry[2] if len(entry) > 2 and isinstance(entry[2], str) else None
+        meta = entry[5] if len(entry) > 5 and isinstance(entry[5], list) else []
+        status_code = None
+        if len(meta) > 8 and isinstance(meta[8], list) and meta[8]:
+            status_code = meta[8][0]
+        download_url = meta[10] if len(meta) > 10 and isinstance(meta[10], str) and meta[10].startswith("http") else None
+
+        width, height = 0, 0
+        actual_seed = seed
+        img_blk = entry[6] if len(entry) > 6 and isinstance(entry[6], list) else None
+        if img_blk:
+            gen_entry = img_blk[0] if len(img_blk) > 0 and isinstance(img_blk[0], list) else []
+            if len(gen_entry) > 1 and isinstance(gen_entry[1], int):
+                actual_seed = gen_entry[1]
+            if not download_url and len(gen_entry) > 13 and isinstance(gen_entry[13], str) and gen_entry[13].startswith("http"):
+                download_url = gen_entry[13]
+            if not download_url and len(img_blk) > 5 and isinstance(img_blk[5], list) and img_blk[5]:
+                cand_u = img_blk[5][0]
+                if isinstance(cand_u, str) and cand_u.startswith("http"):
+                    download_url = cand_u
+            if len(img_blk) > 2 and isinstance(img_blk[2], list) and len(img_blk[2]) >= 2:
+                width = int(img_blk[2][0] or 0)
+                height = int(img_blk[2][1] or 0)
+
+        return {
+            "media_id": media_id,
+            "workflow_id": workflow_id,
+            "download_url": download_url,
+            "seed": actual_seed,
+            "width": width,
+            "height": height,
+            "status_code": status_code,
+        }
+
+    async def _poll_media_ifxmud(
+        self,
+        media_id: str,
+        seed: int = 0,
+        timeout_s: float = 180.0,
+        poll_interval_s: float = 1.5,
+    ) -> dict:
+        """Poll image / upscale completion via BOQ RPC `iFxMud` until status [3] COMPLETED."""
+        started = time.time()
+        source_path = f"/project/{self.project_id}"
+        while (time.time() - started) < timeout_s:
+            await asyncio.sleep(poll_interval_s)
+            try:
+                r = await self._execute_batchexecute(
+                    rpc_id="iFxMud",
+                    inner_payload=[[media_id], None, None, [1]],
+                    source_path=source_path,
+                    timeout_ms=30000,
+                )
+            except Exception as e:
+                log.warning(f"[{self._account_email}] (BOQ iFxMud) poll error for {media_id}: {e}")
+                continue
+
+            rpc_result = r.get("rpc_result")
+            if not isinstance(rpc_result, list) or not rpc_result or not isinstance(rpc_result[0], list):
+                continue
+
+            for m in rpc_result[0]:
+                if not isinstance(m, list) or not m or m[0] != media_id:
+                    continue
+                parsed = self._parse_boq_media_entry(m, seed=seed)
+                if not parsed:
+                    continue
+                st = parsed.get("status_code")
+                if st == 3:
+                    if not parsed.get("download_url"):
+                        parsed["download_url"] = await self.get_download_url(media_id, for_video=False)
+                    if not parsed.get("download_url"):
+                        raise ValueError(f"Ảnh {media_id} tạo xong nhưng không có URL tải về")
+                    self._record_success()
+                    log.info(
+                        f"[{self._account_email}] (BOQ iFxMud) Image ready: "
+                        f"{media_id}, {parsed['width']}x{parsed['height']}, seed={parsed['seed']}"
+                    )
+                    return parsed
+                if st in (4, 5, 7, 8, 9):
+                    raw_m = json.dumps(m, ensure_ascii=False)[:300]
+                    raise ValueError(f"Google Flow báo lỗi tạo ảnh (status={st}): {raw_m}")
+                # st in (None, 1, 2, 6) -> still queued/running
+
+        raise ValueError(f"Quá thời gian chờ ({int(timeout_s)}s) khi tạo ảnh {media_id}")
 
     def _extract_boq_image_result(self, rpc_result: list, seed: int) -> dict:
-        """Extract image data from ogiZ0b RPC response.
+        """Backward-compatible parser for BOQ image responses."""
+        media_arr = rpc_result[0] if isinstance(rpc_result, list) and rpc_result else None
+        if not media_arr or not isinstance(media_arr, list):
+            raise ValueError(f"Empty media array in BOQ response: {str(rpc_result)[:300]}")
+        parsed = self._parse_boq_media_entry(media_arr[0], seed=seed)
+        if not parsed:
+            raise ValueError(f"Failed to parse BOQ image response: {str(rpc_result)[:300]}")
+        self._record_success()
+        return parsed
 
-        Response structure (from HAR):
-        [
-          [  # media array
-            [IMAGE_ID, null, BATCH_ID, null, null, null,
-              [  # image data
-                [null, SEED, ..., PROMPT, ..., BATCH_ID, null,
-                  DOWNLOAD_URL, AR_CODE, ..., IMAGE_ID
-                ],
-                null,
-                [WIDTH, HEIGHT]
-              ]
+    # ── Upscale Image (2K/4K Local GPU + 4K/8K Google Server LcEY2c) ────
+
+    _GOOGLE_UPSCALE_CODES: dict[str, tuple[int, int, int]] = {
+        "2k": (1, 2720, 1530),
+        "4k": (2, 5440, 3060),
+        "8k": (3, 10880, 6120),
+    }
+
+    async def _upscale_image_google(self, media_id: str, resolution: str = "8k") -> dict:
+        """Upscale a Google Flow image natively on Google server via BOQ RPC `LcEY2c` + `iFxMud`."""
+        res_low = (resolution or "8k").lower()
+        code, def_w, def_h = self._GOOGLE_UPSCALE_CODES.get(res_low, (3, 10880, 6120))
+        res_label = res_low.upper()
+        await self.ensure_project_id()
+        await self.preflight_session()
+        source_path = f"/project/{self.project_id}"
+        log.info(f"[{self._account_email}] (BOQ LcEY2c) Upscaling {media_id} to {res_label} (code={code}) on Google Flow...")
+
+        upscaled_media_id: Optional[str] = None
+        for attempt in range(3):
+            if attempt > 0:
+                await asyncio.sleep(2.0)
+                await self.preflight_session()
+            client_ctx = [
+                None, 22, None, None, None,
+                self.project_id,
+                None, None, None, None,
+                ["__MINT_RECAPTCHA__", 1],
             ]
-          ],
-          [  # workflow/batch metadata
-            [BATCH_ID, ...]
-          ]
-        ]
+            r = await self._execute_batchexecute(
+                rpc_id="LcEY2c",
+                inner_payload=[media_id, code, client_ctx],
+                source_path=source_path,
+                timeout_ms=120000,
+                recaptcha_action="IMAGE_GENERATION",
+            )
+            status = r.get("status", 0)
+            err = r.get("error")
+            rpc_result = r.get("rpc_result")
+
+            if err and "PUBLIC_ERROR_MODEL_ACCESS_DENIED" in str(err):
+                raise ValueError(f"Nâng cấp {res_label} yêu cầu tài khoản Google AI Ultra (gói hiện tại chưa hỗ trợ {res_label}).")
+            if status == 400 or (err and ("UNUSUAL_ACTIVITY" in str(err) or "[7," in str(err) or "PERMISSION_DENIED" in str(err))):
+                await self._handle_project_error(status, err)
+                source_path = f"/project/{self.project_id}"
+                if attempt < 2:
+                    continue
+                raise ValueError(f"Upscale {res_label} thất bại (HTTP {status}): {err}")
+            if err or status != 200 or not rpc_result:
+                if attempt < 2:
+                    continue
+                raise ValueError(f"Upscale {res_label} thất bại: {err or f'HTTP {status}'}")
+
+            # Response shape from HAR idx=92: [["<new_media_id>", project_id, ...]]
+            if isinstance(rpc_result, list) and rpc_result:
+                first = rpc_result[0]
+                if isinstance(first, list) and first and isinstance(first[0], str):
+                    upscaled_media_id = first[0]
+                elif isinstance(first, str):
+                    upscaled_media_id = first
+            if upscaled_media_id:
+                break
+
+        if not upscaled_media_id:
+            raise ValueError(f"Google Flow LcEY2c không trả về media_id cho ảnh {res_label}")
+
+        log.info(f"[{self._account_email}] (BOQ LcEY2c) Queued {res_label} media_id={upscaled_media_id} — polling iFxMud...")
+        polled = await self._poll_media_ifxmud(upscaled_media_id, timeout_s=240.0, poll_interval_s=2.0)
+        return {
+            "media_id": upscaled_media_id,
+            "workflow_id": polled.get("workflow_id"),
+            "download_url": polled["download_url"],
+            "encoded_image": None,
+            "width": polled.get("width") or def_w,
+            "height": polled.get("height") or def_h,
+        }
+
+    async def _upscale_image_google_8k(self, media_id: str) -> dict:
+        """Upscale a Google Flow image natively to 8K (~10880x6120) via BOQ RPC `LcEY2c` + `iFxMud`."""
+        return await self._upscale_image_google(media_id, "8k")
+
+    # ── Direct AI Image Editor (CsdYNb object detection + Z9cAtf edit) ──
+
+    async def detect_image_objects(
+        self,
+        media_id: str,
+        workflow_id: Optional[str] = None,
+    ) -> list[dict]:
+        """Detect selectable objects & bounding boxes in a Flow image via BOQ RPC `CsdYNb`.
+
+        Response shape (verified from HAR idx=22/44):
+            `[[[[ymin, xmin, ymax, xmax], label, category], ...]]`
+        Coordinates are 0..1000 normalized; Google encodes 0 as `null` in some entries.
+        We return BOTH `box` (null -> 0 for canvas overlay) and `raw_box` (verbatim for Z9cAtf).
         """
-        try:
-            media_arr = rpc_result[0]
-            if not media_arr or not isinstance(media_arr, list):
-                raise ValueError(f"Empty media array in BOQ response: {str(rpc_result)[:300]}")
+        if not media_id:
+            raise ValueError("Thiếu media_id để quét vật thể")
+        await self.ensure_project_id()
+        source_path = (
+            f"/project/{self.project_id}/edit/{workflow_id}"
+            if workflow_id
+            else f"/project/{self.project_id}"
+        )
+        r = await self._execute_batchexecute(
+            rpc_id="CsdYNb",
+            inner_payload=[media_id],
+            source_path=source_path,
+            timeout_ms=45000,
+        )
+        status = r.get("status", 0)
+        err = r.get("error")
+        rpc_result = r.get("rpc_result")
+        if err or status != 200 or not isinstance(rpc_result, list):
+            raise ValueError(f"Quét vật thể thất bại: {err or f'HTTP {status}'}")
 
-            first_media = media_arr[0]
-            image_id = first_media[0]
+        raw_items = rpc_result[0] if rpc_result and isinstance(rpc_result[0], list) else []
+        objects: list[dict] = []
+        for idx, entry in enumerate(raw_items):
+            if not isinstance(entry, list) or len(entry) < 2 or not isinstance(entry[0], list):
+                continue
+            raw_box = list(entry[0][:4])
+            while len(raw_box) < 4:
+                raw_box.append(0)
+            norm_box = [int(v) if isinstance(v, (int, float)) else 0 for v in raw_box]
+            label = str(entry[1] or f"Object {idx + 1}")
+            category = int(entry[2]) if len(entry) > 2 and isinstance(entry[2], (int, float)) else 3
+            objects.append({
+                "id": f"obj_{idx}",
+                "box": norm_box,
+                "raw_box": raw_box,
+                "label": label,
+                "category": category,
+            })
+        log.info(f"[{self._account_email}] (BOQ CsdYNb) Detected {len(objects)} objects for {media_id}")
+        return objects
 
-            image_data = first_media[6]  # [[...], null, [W, H]]
-            gen_entry = image_data[0]    # [null, seed, ..., url, ...]
-            dims = image_data[2]         # [width, height]
+    async def edit_image(
+        self,
+        media_id: str,
+        mode: str,
+        *,
+        selected_objects: list[dict] | None = None,
+        color_hex: Optional[str] = None,
+        prompt: str = "",
+        aspect_ratio: str = "16:9",
+        workflow_id: Optional[str] = None,
+        image_resolution: str = "2k",
+    ) -> dict:
+        """Apply direct in-place AI edit on a Google Flow image via BOQ `Z9cAtf` + `iFxMud`.
 
-            actual_seed = gen_entry[1] if gen_entry[1] else seed
-            download_url = gen_entry[13]  # flow-content.google URL
-            media_id = gen_entry[17] if len(gen_entry) > 17 else image_id
+        Supported modes (wire layouts verified against HAR idx=34, 53, 74):
+          - `isolate`: Isolate selected object(s) onto transparent PNG (`cand[15] = [[objs, None, None, None, []]]`).
+          - `recolor`: Recolor selected object(s) to `#RRGGBB` (`cand[15] = [[objs, None, None, None, None, [hex]]]`).
+          - `prompt`:  Edit current base image via natural-language prompt (`cand[8] = [[[prompt]]]`).
+        """
+        import uuid as _uuid
 
-            width = dims[0] if dims and len(dims) > 0 else 0
-            height = dims[1] if dims and len(dims) > 1 else 0
+        mode_clean = (mode or "").strip().lower()
+        if mode_clean not in ("isolate", "recolor", "prompt"):
+            raise ValueError(f"Chế độ chỉnh sửa không hợp lệ: {mode}")
+        if not media_id:
+            raise ValueError("Thiếu media_id ảnh gốc")
 
-            self._record_success()
+        raw_objs: list[list] = []
+        selected_labels: list[str] = []
+        for obj in (selected_objects or []):
+            if not isinstance(obj, dict):
+                continue
+            rb = obj.get("raw_box") or obj.get("box")
+            if isinstance(rb, list) and len(rb) >= 4:
+                lbl = str(obj.get("label") or "Object")
+                cat = int(obj.get("category") if obj.get("category") is not None else 3)
+                raw_objs.append([rb[:4], lbl, cat])
+                selected_labels.append(lbl)
+
+        clean_hex = ""
+        if mode_clean == "isolate":
+            if not raw_objs:
+                raise ValueError("Hãy chọn ít nhất 1 vật thể để tách nền")
+        elif mode_clean == "recolor":
+            if not raw_objs:
+                raise ValueError("Hãy chọn ít nhất 1 vật thể để đổi màu")
+            m_hex = re.fullmatch(r"#?[0-9a-fA-F]{6}", (color_hex or "").strip())
+            if not m_hex:
+                raise ValueError("Mã màu không hợp lệ (cần dạng #RRGGBB, ví dụ #7B0628)")
+            raw_h = (color_hex or "").strip().upper()
+            clean_hex = raw_h if raw_h.startswith("#") else f"#{raw_h}"
+        else:
+            prompt_clean = (prompt or "").strip()
+            if not prompt_clean:
+                raise ValueError("Hãy nhập mô tả nội dung muốn chỉnh sửa")
+            if selected_labels and not any(lbl.lower() in prompt_clean.lower() for lbl in selected_labels):
+                prompt = f"Edit only {', '.join(selected_labels)}: {prompt_clean}"
+            else:
+                prompt = prompt_clean
+
+        await self.ensure_project_id()
+        await self.preflight_session()
+
+        live_wire = await self._resolve_live_image_model("nano_banana_3")
+        model_name = live_wire or self.BOQ_IMAGE_MODEL_MAP["nano_banana_3"]
+        ar_code = self.BOQ_ASPECT_RATIO_MAP.get(aspect_ratio, 3)
+        res_code = 2 if str(image_resolution or "2k").lower() == "2k" else 1
+        seed = _rand.randint(100000, 2147483647)
+
+        source_path = (
+            f"/project/{self.project_id}/edit/{workflow_id}"
+            if workflow_id
+            else f"/project/{self.project_id}"
+        )
+
+        result = None
+        for attempt in range(4):
+            if attempt > 0:
+                await asyncio.sleep(2.0)
+                await self.preflight_session()
+
+            client_ctx = [
+                None, 22, None, None, workflow_id,
+                self.project_id,
+                None, None, None, None,
+                ["__MINT_RECAPTCHA__", 1],
+            ]
+            op_uuid = str(_uuid.uuid4()).upper()
+            batch_uuid = str(_uuid.uuid4()).upper()
+
+            if mode_clean == "isolate":
+                prompt_slot: Any = []
+                thinking_slot: Any = None
+                edit_slot: Any = [[raw_objs, None, None, None, []]]
+            elif mode_clean == "recolor":
+                prompt_slot = []
+                thinking_slot = 3
+                edit_slot = [[raw_objs, None, None, None, None, [clean_hex]]]
+            else:
+                prompt_slot = [[[prompt]]]
+                thinking_slot = 3
+                edit_slot = None
+
+            candidate = [
+                None, None,
+                [[media_id, None, None, None, 2]],
+                seed,
+                ar_code,
+                model_name,
+                None,
+                client_ctx,
+                prompt_slot,
+                None, None, None, None,
+                op_uuid,
+                thinking_slot,
+                edit_slot,
+                None,
+                res_code,
+            ]
+            inner_payload = [[candidate], None, client_ctx, [batch_uuid]]
+
             log.info(
-                f"[{self._account_email}] (BOQ) Image gen OK: "
-                f"{image_id}, {width}x{height}, seed={actual_seed}"
+                f"[{self._account_email}] (BOQ Z9cAtf edit) mode={mode_clean}, "
+                f"media={media_id[:12]}, objs={len(raw_objs)}, res={'2K' if res_code == 2 else '1K'}"
             )
-
-            return {
-                "media_id": media_id or image_id,
-                "download_url": download_url,
-                "seed": actual_seed,
-                "width": width,
-                "height": height,
-            }
-        except (IndexError, TypeError, KeyError) as e:
-            log.error(
-                f"[{self._account_email}] (BOQ) Failed to parse ogiZ0b response: "
-                f"{e} — raw: {str(rpc_result)[:500]}"
+            r = await self._execute_batchexecute(
+                rpc_id="Z9cAtf",
+                inner_payload=inner_payload,
+                source_path=source_path,
+                timeout_ms=120000,
+                recaptcha_action="IMAGE_GENERATION",
             )
+            status = r.get("status", 0)
+            err = r.get("error")
+            rpc_result = r.get("rpc_result")
 
-    # ── Upscale Image (GPU-Accelerated 2K/4K Upscale) ─────────────────
+            if err and "PUBLIC_ERROR_MODEL_ACCESS_DENIED" in str(err):
+                if res_code == 2:
+                    log.warning(f"[{self._account_email}] Edit 2K denied — auto-downgrading to 1K...")
+                    res_code = 1
+                    continue
+                raise ValueError(f"Tài khoản hiện tại không có quyền chỉnh sửa model {model_name}")
+
+            if status == 400 or (err and ("PROJECT_NOT_FOUND" in str(err) or "UNUSUAL_ACTIVITY" in str(err) or "[7," in str(err) or "PERMISSION_DENIED" in str(err))):
+                await self._handle_project_error(status, err)
+                workflow_id = None
+                source_path = f"/project/{self.project_id}"
+                if attempt < 3:
+                    continue
+                raise ValueError(f"Chỉnh sửa ảnh thất bại (HTTP {status}): {err}")
+
+            if err or status != 200 or not rpc_result:
+                if err and ("QUOTA_REACHED" in str(err) or "PER_MODEL_DAILY_QUOTA" in str(err)):
+                    raise ValueError(f"Google Flow báo hết hạn mức: {err}")
+                if attempt < 3:
+                    continue
+                raise ValueError(f"Chỉnh sửa ảnh thất bại: {err or f'HTTP {status}'}")
+
+            result = rpc_result
+            break
+        else:
+            raise ValueError("Chỉnh sửa ảnh thất bại sau nhiều lần thử")
+
+        entry = (
+            result[0][0]
+            if isinstance(result, list) and result and isinstance(result[0], list) and result[0]
+            else None
+        )
+        parsed = self._parse_boq_media_entry(entry, seed=seed)
+        if parsed and parsed.get("download_url") and parsed.get("status_code") in (None, 3):
+            self._record_success()
+            return parsed
+
+        new_media_id = (parsed or {}).get("media_id")
+        if not new_media_id:
+            raise ValueError(f"Google Flow không trả về media_id sau chỉnh sửa: {str(result)[:300]}")
+
+        log.info(f"[{self._account_email}] (BOQ Z9cAtf edit) Queued media_id={new_media_id} — polling iFxMud...")
+        polled = await self._poll_media_ifxmud(new_media_id, seed=seed, timeout_s=180.0, poll_interval_s=1.5)
+        if not polled.get("workflow_id") and (parsed or {}).get("workflow_id"):
+            polled["workflow_id"] = parsed["workflow_id"]
+        return polled
 
     async def upscale_image(
         self,
@@ -1196,26 +1855,18 @@ class BridgeFlowClient(FlowClient):
         resolution: str = "4k",
         input_path: str | Path | None = None,
     ) -> dict:
-        """Upscale an image to 2K or 4K.
+        """Upscale an image to 2K, 4K (local GPU Real-ESRGAN) or 8K (Google Flow LcEY2c).
 
-        Uses local GPU-accelerated Real-ESRGAN NCNN Vulkan (~1.8s on RTX 4060 Ti)
-        with PIL Lanczos fallback. Completely avoids Google reCAPTCHA Enterprise bot
-        detection (PUBLIC_ERROR_UNUSUAL_ACTIVITY) and network failures.
-
-        Args:
-            media_id: The media_id / generation_id of the source image
-            resolution: "2k" or "4k"
-            input_path: Optional direct path to source image file
-
-        Returns:
-            dict with:
-                - media_id: str
-                - download_url: Optional[str]
-                - encoded_image: bytes (raw JPEG/PNG bytes)
-                - width: int
-                - height: int
+        - 2K / 4K: Local GPU-accelerated Real-ESRGAN NCNN Vulkan (~1.8s on RTX 4060 Ti)
+          with PIL Lanczos fallback.
+        - 8K: Native Google Flow server-side `UPSAMPLER_E` via `LcEY2c` + `iFxMud`
+          (10880x6120, 0 credit on Ultra tier).
         """
-        scale = 2 if resolution.lower() == "2k" else 4
+        res_low = (resolution or "4k").lower()
+        if res_low == "8k":
+            return await self._upscale_image_google_8k(media_id)
+
+        scale = 2 if res_low == "2k" else 4
         log.info(
             f"[{self._account_email}] Upscaling image {media_id} to {resolution} (scale={scale})"
         )
@@ -1269,7 +1920,7 @@ class BridgeFlowClient(FlowClient):
             "height": up_h,
         }
 
-    # ── Video gen (BOQ batchexecute `eb1hJf` + `jwpduf`) ───────────
+    # ── Video gen (BOQ batchexecute `YhhmEf`/`eb1hJf`/`nprQif`/`MZZa6b` + `iFxMud`) ─
 
     BOQ_VIDEO_MODEL_MAP = {
         "veo_3_generate_video_fast": "veo_3_1_t2v_fast",
@@ -1289,7 +1940,7 @@ class BridgeFlowClient(FlowClient):
         "veo_3_1_r2v_quality": "veo_3_1_r2v_quality",
         "veo_3_1_fast": "veo_3_1_t2v_fast",
         "veo_3_1_quality": "veo_3_1_t2v_quality",
-        "omni_flash": "omni_flash",
+        "omni_flash": "macaron_cookie_t2v_8s",
         "lite": "veo_3_1_t2v_lite",
         "lite_lp": "veo_3_1_t2v_lite_low_priority",
         "fast": "veo_3_1_t2v_fast",
@@ -1370,53 +2021,70 @@ class BridgeFlowClient(FlowClient):
         # Map aspect ratio: 2 = 16:9 (LANDSCAPE), 1 = 9:16 (PORTRAIT)
         ar_code = 1 if ("9:16" in str(aspect_ratio) or "PORTRAIT" in str(aspect_ratio).upper()) else 2
 
-        # Map model name and RPC ID
+        # Map model name and RPC ID (preserve exact wire keys like macaron_cookie_* / veo_3_1_*_6s_fl)
+        mk = str(model_key or "").strip()
+        is_exact_wire = mk.startswith(("macaron_cookie_", "veo_3_1_", "abra_"))
+
         if is_ingredients and (ref_media_ids or reference_image):
             if not ref_media_ids and reference_image:
                 ref_media_ids = [reference_image]
             rpc_id = "MZZa6b"
-            if model_key in ("lite_lp", "veo_3_1_r2v_lite_low_priority", "veo_3_1_i2v_lite_low_priority", "veo_3_1_t2v_lite_low_priority"):
+            if mk.startswith("macaron_cookie_r2v_") or mk.startswith("veo_3_1_r2v_"):
+                model_name = mk
+            elif mk.startswith("macaron_cookie_"):
+                model_name = f"macaron_cookie_r2v_{duration}s"
+            elif mk in ("lite_lp", "veo_3_1_r2v_lite_low_priority", "veo_3_1_i2v_lite_low_priority", "veo_3_1_t2v_lite_low_priority"):
                 model_name = "veo_3_1_r2v_lite_low_priority"
-            elif "fast" in str(model_key):
+            elif "fast" in mk:
                 model_name = "veo_3_1_r2v_fast"
-            elif "quality" in str(model_key):
+            elif "quality" in mk:
                 model_name = "veo_3_1_r2v_quality"
             else:
                 model_name = "veo_3_1_r2v_lite"
         elif (is_first_last and reference_image) or (reference_image and actual_end):
-            rpc_id = "anprQif"
+            rpc_id = "nprQif"
             if not actual_end:
                 actual_end = reference_image  # loop video: end frame = start frame
-            if model_key in ("lite_lp", "veo_3_1_i2v_lite_low_priority"):
-                model_name = "veo_3_1_i2v_lite_low_priority"
-            elif "fast" in str(model_key):
+            if mk.startswith("macaron_cookie_i2v_fl_") or "interpolation" in mk or "_fl" in mk:
+                model_name = mk
+            elif mk.startswith("macaron_cookie_"):
+                model_name = f"macaron_cookie_i2v_fl_{duration}s"
+            elif mk in ("lite_lp", "veo_3_1_i2v_lite_low_priority"):
+                model_name = "veo_3_1_interpolation_lite_low_priority"
+            elif "fast" in mk:
                 model_name = "veo_3_1_i2v_fast"
-            elif "quality" in str(model_key):
+            elif "quality" in mk:
                 model_name = "veo_3_1_i2v_quality"
             else:
-                model_name = self.BOQ_VIDEO_MODEL_MAP.get(model_key, "veo_3_1_i2v_lite")
+                model_name = self.BOQ_VIDEO_MODEL_MAP.get(mk, "veo_3_1_interpolation_lite")
         elif reference_image:
             rpc_id = "eb1hJf"
-            if model_key in ("lite_lp", "veo_3_1_i2v_lite_low_priority"):
+            if is_exact_wire and ("_i2v_" in mk or mk.startswith("macaron_cookie_i2v_")):
+                model_name = mk
+            elif mk.startswith("macaron_cookie_"):
+                model_name = f"macaron_cookie_i2v_{duration}s"
+            elif mk in ("lite_lp", "veo_3_1_i2v_lite_low_priority"):
                 model_name = "veo_3_1_i2v_lite_low_priority"
-            elif model_key and "i2v" in model_key:
-                model_name = self.BOQ_VIDEO_MODEL_MAP.get(model_key, model_key)
-            elif model_key and "fast" in model_key:
+            elif "fast" in mk:
                 model_name = "veo_3_1_i2v_fast"
-            elif model_key and "quality" in model_key:
+            elif "quality" in mk:
                 model_name = "veo_3_1_i2v_quality"
             else:
-                model_name = "veo_3_1_i2v_lite"
+                model_name = self.BOQ_VIDEO_MODEL_MAP.get(mk, "veo_3_1_i2v_lite")
         else:
             rpc_id = "YhhmEf"
-            if model_key in ("lite_lp", "veo_3_1_t2v_lite_low_priority"):
+            if is_exact_wire and ("_t2v_" in mk or mk.startswith("macaron_cookie_t2v_")):
+                model_name = mk
+            elif mk.startswith("macaron_cookie_"):
+                model_name = f"macaron_cookie_t2v_{duration}s"
+            elif mk in ("lite_lp", "veo_3_1_t2v_lite_low_priority"):
                 model_name = "veo_3_1_t2v_lite_low_priority"
-            elif model_key and "fast" in model_key:
+            elif "fast" in mk:
                 model_name = "veo_3_1_t2v_fast"
-            elif model_key and "quality" in model_key:
+            elif "quality" in mk:
                 model_name = "veo_3_1_t2v_quality"
             else:
-                model_name = self.BOQ_VIDEO_MODEL_MAP.get(model_key, model_key or "veo_3_1_t2v_lite")
+                model_name = self.BOQ_VIDEO_MODEL_MAP.get(mk, mk or "veo_3_1_t2v_lite")
 
         source_path = f"/project/{self.project_id}"
         log.info(
@@ -1455,17 +2123,21 @@ class BridgeFlowClient(FlowClient):
                     None,
                     [None, None, None, None, uuid_a, uuid_b],
                 ]
-            elif rpc_id == "anprQif":
-                # First & Last Frame Interpolation
-                ref_config = [None, reference_image, None, None, actual_end, [None, None, 1, 1]]
+            elif rpc_id == "nprQif":
+                # First & Last Frame Interpolation (exact layout verified from HAR idx=174/202/217)
+                start_cfg = [None, reference_image, None, None, None, [None, None, 1, 1]]
+                end_cfg = [None, actual_end, None, None, None, [None, None, 1, 1]]
                 candidate = [
                     prompt_item,
                     model_name,
                     ar_code,
                     None,
-                    ref_config,
+                    start_cfg,
+                    end_cfg,
                     [None, None, None, None, uuid_a, uuid_b],
                 ]
+                if model_name.endswith("_360p"):
+                    candidate.extend([None, None, [4]])
             elif rpc_id == "eb1hJf":
                 # Start Frame Image-to-Video
                 ref_config = [None, reference_image, None, None, None, [None, None, 1, 1]]
@@ -1478,7 +2150,7 @@ class BridgeFlowClient(FlowClient):
                     [None, None, None, None, uuid_a, uuid_b],
                 ]
             else:
-                # Text-to-Video: 5-item candidate directly ending with UUIDs at index 4 (confirmed via HAR capture)
+                # Text-to-Video: 5-item candidate directly ending with UUIDs at index 4 (confirmed via HAR idx=154)
                 candidate = [
                     prompt_item,
                     model_name,
@@ -1491,7 +2163,7 @@ class BridgeFlowClient(FlowClient):
             inner_payload = [
                 [candidate],
                 client_ctx,
-                [batch_uuid, 2],
+                [batch_uuid, 1],
             ]
 
             r = await self._execute_batchexecute(
@@ -1536,27 +2208,29 @@ class BridgeFlowClient(FlowClient):
                 raise ValueError(f"Không thể trích xuất ID video: {e}")
 
     async def poll_status(self, generation_id: str) -> dict:
-        """Poll video generation status via BOQ batchexecute RPC `jwpduf`."""
+        """Poll video generation status via BOQ batchexecute RPC `iFxMud` (new Dec 2026 Flow UI)."""
         inner_payload = [
+            [generation_id],
             None,
             None,
-            [[generation_id]],
+            [1],
         ]
 
         try:
             r = await self._execute_batchexecute(
-                rpc_id="jwpduf",
+                rpc_id="iFxMud",
                 inner_payload=inner_payload,
                 source_path=f"/project/{self.project_id}",
                 timeout_ms=30000,
             )
             rpc_result = r.get("rpc_result")
-            if not rpc_result or not isinstance(rpc_result, list) or len(rpc_result) < 3:
+            if not rpc_result or not isinstance(rpc_result, list):
                 return {"state": "RUNNING"}
 
-            items = rpc_result[2]
-            if not items or not isinstance(items, list):
-                return {"state": "COMPLETED"}
+            # iFxMud returns [[media_obj, ...], ...] (media items at index 0)
+            items = rpc_result[0] if isinstance(rpc_result[0], list) else []
+            if not items:
+                return {"state": "RUNNING"}
 
             for it in items:
                 if isinstance(it, list) and len(it) > 0 and it[0] == generation_id:
@@ -1566,7 +2240,7 @@ class BridgeFlowClient(FlowClient):
                         status_code = meta[8][0]
 
                     if status_code == 3:
-                        log.info(f"[{self._account_email}] (BOQ) Video {generation_id} COMPLETED")
+                        log.info(f"[{self._account_email}] (BOQ iFxMud) Video {generation_id} COMPLETED")
                         return {
                             "state": "COMPLETED",
                             "name": generation_id,
@@ -1579,10 +2253,16 @@ class BridgeFlowClient(FlowClient):
                             },
                             "media": [{"name": generation_id}],
                         }
-                    elif status_code == 6:
+                    if status_code in (4, 5, 7, 8, 9):
+                        log.warning(f"[{self._account_email}] (BOQ iFxMud) Video {generation_id} FAILED (status={status_code})")
+                        return {
+                            "state": "FAILED",
+                            "error": f"Google Flow video generation failed (status={status_code})",
+                        }
+                    if status_code in (1, 2, 6):
                         return {"state": "RUNNING"}
-                    elif status_code is not None:
-                        log.warning(f"[{self._account_email}] (BOQ) Video {generation_id} status code: {status_code}")
+                    if status_code is not None:
+                        log.warning(f"[{self._account_email}] (BOQ iFxMud) Video {generation_id} status code: {status_code}")
 
             return {"state": "RUNNING"}
         except Exception as e:
@@ -1592,10 +2272,10 @@ class BridgeFlowClient(FlowClient):
     # ── Binary downloads ───────────────────────────────────────────
 
     async def get_download_url(self, media_id: str, for_video: bool = True) -> Optional[str]:
-        """Fetch signed download URL for media_id via BOQ RPC `as29s`.
+        """Fetch download URL for media_id via BOQ RPC `as29s` (`[media_id, null, [1]]`).
 
-        Queries flow-content.google signed CDN URL directly from Google Flow.
-        For videos, prioritizes the `/video/` stream over the `/image/` thumbnail.
+        Supports both legacy `flow-content.google` signed URLs and new FIFE
+        `lh3.googleusercontent.com/asb/...` / `flow.google.com/asb/...` URLs.
         """
         if not media_id:
             return None
@@ -1605,28 +2285,38 @@ class BridgeFlowClient(FlowClient):
             try:
                 r = await self._execute_batchexecute(
                     rpc_id="as29s",
-                    inner_payload=[media_id],
+                    inner_payload=[media_id, None, [1]],
                     source_path=f"/project/{self.project_id}",
                     timeout_ms=30000,
                 )
                 rpc_result = r.get("rpc_result")
                 if rpc_result:
-                    import re
-                    found_urls = re.findall(r'https://flow-content\.google/[^\s",\']+', json.dumps(rpc_result))
+                    raw_rpc = json.dumps(rpc_result)
+                    flow_cdn_urls = re.findall(r'https://flow-content\.google/[^\s",\']+', raw_rpc)
+                    fife_urls = re.findall(
+                        r'https://(?:flow\.google\.com/asb|lh3\.googleusercontent\.com|[^/\s",\']+\.fife\.usercontent\.google\.com)/[^\s",\']+',
+                        raw_rpc,
+                    )
                     if for_video:
-                        video_urls = [u for u in found_urls if "/video/" in u]
+                        video_urls = [u for u in flow_cdn_urls if "/video/" in u]
                         if video_urls:
                             url = video_urls[0]
                             log.info(f"[{self._account_email}] (BOQ) Got signed VIDEO download URL (attempt {attempt}): {url[:80]}...")
                             return url
+                        if fife_urls:
+                            url = fife_urls[0]
+                            log.info(f"[{self._account_email}] (BOQ) Got FIFE VIDEO download URL (attempt {attempt}): {url[:80]}...")
+                            return url
                         log.warning(
                             f"[{self._account_email}] (BOQ) as29s attempt {attempt}/{attempts}: "
-                            f"found image URL but /video/ URL not ready yet"
+                            f"video URL not ready yet"
                         )
-                    elif found_urls:
-                        url = found_urls[0]
-                        log.info(f"[{self._account_email}] (BOQ) Got signed download URL: {url[:80]}...")
-                        return url
+                    else:
+                        found = flow_cdn_urls or fife_urls
+                        if found:
+                            url = found[0]
+                            log.info(f"[{self._account_email}] (BOQ) Got download URL: {url[:80]}...")
+                            return url
                 log.warning(f"[{self._account_email}] (BOQ) as29s returned no URL (attempt {attempt}): {rpc_result}")
             except Exception as e:
                 log.warning(f"[{self._account_email}] (BOQ) get_download_url error (attempt {attempt}): {e}")
@@ -1637,41 +2327,61 @@ class BridgeFlowClient(FlowClient):
         return None
 
     async def _fetch_mp4_via_browser(self, media_id: str) -> Optional[bytes]:
-        """Fetch generated video bytes via signed URL and proxy fetch (Zero DOM).
+        """Fetch generated video bytes via `as29s` URL using direct FlowSession first
+        (same-origin `flow.google.com/asb/...=d`), falling back to extension proxy."""
+        from .flow_session import rewrite_asb_download_url
 
-        1. Query signed CDN video URL via as29s RPC and fetch via bridge proxy_fetch_binary
-        2. Fallback to labs.google trpc redirect if as29s doesn't give a video URL
-        """
-        # Method 1: get signed /video/ URL via as29s + extension proxy
         download_url = await self.get_download_url(media_id, for_video=True)
+        auth_index = "0"
         if download_url:
+            # Path 1: Direct Python httpx download with Google cookies
+            try:
+                session = await self.get_flow_session()
+                auth_index = session.auth_index or "0"
+                status, body, ct = await session.download_media(download_url, timeout_s=300.0, is_video=True)
+                if status in (401, 403) or (status == 200 and "text/html" in ct):
+                    if await self._refresh_flow_cookies(session):
+                        status, body, ct = await session.download_media(download_url, timeout_s=300.0, is_video=True)
+                is_html = "text/html" in ct or body.lstrip()[:15].lower().startswith((b"<!doctype", b"<html"))
+                is_img = ct.startswith("image/") or body.startswith((b"\xff\xd8\xff", b"\x89PNG"))
+                if status == 200 and len(body) > 10_000 and not is_html and not is_img:
+                    log.info(f"(bridge) _fetch_mp4_via_browser OK (direct): {len(body)} bytes ({ct})")
+                    return body
+                log.warning(f"(bridge) Direct video download failed: status={status}, ct={ct}, size={len(body)}")
+            except Exception as e:
+                log.warning(f"(bridge) Direct video download error (falling back to extension): {e}")
+
+            # Path 2: Fallback via Chrome extension proxy on same-origin flow.google.com/asb/...=d
+            ext_url = rewrite_asb_download_url(download_url, auth_index, "=d") if "/asb/" in download_url else download_url
             try:
                 status, body, _ = await bridge.proxy_fetch_binary(
-                    url=download_url,
+                    url=ext_url,
                     method="GET",
                     timeout_ms=300000,
                     account_email=self._account_email,
+                    credentials="include",
                 )
-                if status == 200 and body and len(body) > 100_000:
-                    if body.startswith(b"\xff\xd8\xff"):
-                        log.warning(f"(bridge) _fetch_mp4_via_browser: Got JPEG image instead of MP4 video!")
+                if status == 200 and body and len(body) > 10_000:
+                    if body.startswith((b"\xff\xd8\xff", b"\x89PNG")):
+                        log.warning("(bridge) _fetch_mp4_via_browser: Got image instead of MP4 video!")
                     else:
-                        log.info(f"(bridge) _fetch_mp4_via_browser OK via as29s: {len(body)} bytes (MP4)")
+                        log.info(f"(bridge) _fetch_mp4_via_browser OK via ext: {len(body)} bytes (MP4)")
                         return body
                 log.warning(f"(bridge) _fetch_mp4_via_browser status={status}, size={len(body) if body else 0}")
             except Exception as e:
                 log.warning(f"(bridge) _fetch_mp4_via_browser error on signed URL: {e}")
 
-        # Method 3: fallback to labs.google trpc redirect
+        # Path 3: Legacy fallback to labs.google trpc redirect
         trpc_url = f"https://labs.google/fx/api/trpc/media.getMediaUrlRedirect?name={media_id}"
         try:
-            status, body, resp_headers = await bridge.proxy_fetch_binary(
+            status, body, _ = await bridge.proxy_fetch_binary(
                 url=trpc_url,
                 method="GET",
                 timeout_ms=300000,
                 account_email=self._account_email,
+                credentials="include",
             )
-            if status == 200 and body and len(body) > 100_000 and not body.startswith(b"\xff\xd8\xff"):
+            if status == 200 and body and len(body) > 10_000 and not body.startswith((b"\xff\xd8\xff", b"\x89PNG")):
                 log.info(f"(bridge) _fetch_mp4_via_browser OK via trpc: {len(body)} bytes")
                 return body
         except Exception as e:
@@ -1680,19 +2390,37 @@ class BridgeFlowClient(FlowClient):
         return None
 
     async def download_video(self, url: str, output_path: str) -> bool:
-        """Download mp4 from a signed URL via bridge (preserves cookies
-        for any subsequent auth redirect)."""
+        """Download mp4 directly via FlowSession (with Google cookies), falling back to bridge."""
         if not url:
             return False
+        from .flow_session import rewrite_asb_download_url
+
+        auth_index = "0"
         try:
-            status, body, _ = await bridge.proxy_fetch_binary(
-                url=url, method="GET", timeout_ms=300000,
-                account_email=self._account_email,
-            )
-            if status == 200 and body and len(body) > 100_000:
+            session = await self.get_flow_session()
+            auth_index = session.auth_index or "0"
+            status, body, ct = await session.download_media(url, timeout_s=300.0, is_video=True)
+            is_html = "text/html" in ct or body.lstrip()[:15].lower().startswith((b"<!doctype", b"<html"))
+            is_img = ct.startswith("image/") or body.startswith((b"\xff\xd8\xff", b"\x89PNG"))
+            if status == 200 and len(body) > 10_000 and not is_html and not is_img:
                 Path(output_path).parent.mkdir(parents=True, exist_ok=True)
                 Path(output_path).write_bytes(body)
-                log.info(f"(bridge) Downloaded video: {output_path} ({len(body)} bytes)")
+                log.info(f"(bridge) Downloaded video (direct): {output_path} ({len(body)} bytes)")
+                return True
+        except Exception as e:
+            log.warning(f"(bridge) Direct download_video error: {e}")
+
+        ext_url = rewrite_asb_download_url(url, auth_index, "=d") if "/asb/" in url else url
+        try:
+            status, body, _ = await bridge.proxy_fetch_binary(
+                url=ext_url, method="GET", timeout_ms=300000,
+                account_email=self._account_email,
+                credentials="include",
+            )
+            if status == 200 and body and len(body) > 10_000 and not body.startswith((b"\xff\xd8\xff", b"\x89PNG")):
+                Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+                Path(output_path).write_bytes(body)
+                log.info(f"(bridge) Downloaded video (ext): {output_path} ({len(body)} bytes)")
                 return True
             log.warning(f"(bridge) download_video: status={status}, size={len(body) if body else 0}")
             return False
@@ -1701,7 +2429,8 @@ class BridgeFlowClient(FlowClient):
             return False
 
     async def download_image(self, url: str, output_path: str, raw_bytes: bytes | None = None) -> bool:
-        """Download generated image from URL via bridge or save pre-fetched raw bytes."""
+        """Download generated image directly via FlowSession (same-origin `flow.google.com/asb/...=d`
+        + FIFE `=s0` fallback), falling back to the Chrome extension bridge if needed."""
         if raw_bytes and len(raw_bytes) > 100:
             try:
                 Path(output_path).parent.mkdir(parents=True, exist_ok=True)
@@ -1713,17 +2442,51 @@ class BridgeFlowClient(FlowClient):
 
         if not url:
             return False
+
+        from .flow_session import normalize_fife_image_url, rewrite_asb_download_url
+
+        # Path 1: Direct Python httpx download with domain-scoped Chrome cookies.
+        auth_index = "0"
         try:
-            status, body, _ = await bridge.proxy_fetch_binary(
-                url=url, method="GET", timeout_ms=60000,
-                account_email=self._account_email,
-            )
-            if status == 200 and body and len(body) > 100:
+            session = await self.get_flow_session()
+            auth_index = session.auth_index or "0"
+            status, body, ct = await session.download_media(url, timeout_s=60.0)
+            if status in (401, 403) or (status == 200 and "text/html" in ct):
+                log.info(f"[{self._account_email}] Image download got HTTP {status} ({ct}) — refreshing cookies and retrying...")
+                if await self._refresh_flow_cookies(session):
+                    status, body, ct = await session.download_media(url, timeout_s=60.0)
+            is_html = "text/html" in ct or body.lstrip()[:15].lower().startswith((b"<!doctype", b"<html"))
+            if status == 200 and len(body) > 100 and not is_html:
                 Path(output_path).parent.mkdir(parents=True, exist_ok=True)
                 Path(output_path).write_bytes(body)
-                log.info(f"(bridge) Downloaded image: {output_path} ({len(body)} bytes)")
+                log.info(f"(bridge) Downloaded image (direct): {output_path} ({len(body)} bytes)")
                 return True
-            log.warning(f"(bridge) download_image: status={status}, size={len(body) if body else 0}")
+            log.warning(f"(bridge) Direct download_image failed: status={status}, ct={ct}, size={len(body)}")
+        except Exception as e:
+            log.warning(f"(bridge) Direct download_image error (falling back to extension): {e}")
+
+        # Path 2: Fallback via Chrome extension with credentials="include" on same-origin flow.google.com/asb/...=d
+        dl_url = (
+            rewrite_asb_download_url(url, auth_index, "=d")
+            if "/asb/" in url
+            else normalize_fife_image_url(url, auth_index)
+        )
+        try:
+            status, body, resp_headers = await bridge.proxy_fetch_binary(
+                url=dl_url,
+                method="GET",
+                timeout_ms=60000,
+                account_email=self._account_email,
+                credentials="include",
+            )
+            ct = (resp_headers.get("content-type") or "").lower() if isinstance(resp_headers, dict) else ""
+            is_html = "text/html" in ct or (body and body.lstrip()[:15].lower().startswith((b"<!doctype", b"<html")))
+            if status == 200 and body and len(body) > 100 and not is_html:
+                Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+                Path(output_path).write_bytes(body)
+                log.info(f"(bridge) Downloaded image (ext): {output_path} ({len(body)} bytes)")
+                return True
+            log.warning(f"(bridge) download_image: status={status}, ct={ct}, size={len(body) if body else 0}")
             return False
         except Exception as e:
             log.error(f"(bridge) download_image error: {e}")

@@ -16,7 +16,6 @@ import './tasks_store.js';
 import { renderContent } from './pages/content.js';
 import { renderImage } from './pages/image.js';
 import { renderStoryboard } from './pages/storyboard.js';
-import { renderShakker } from './pages/shakker.js';
 import { renderLongVideo } from './pages/long_video.js';
 import { renderYoutube } from './pages/youtube.js';
 import { renderScript } from './pages/script.js';
@@ -46,7 +45,6 @@ const PAGES = {
   'content':       { title: 'Tạo Video',         subtitle: 'Tạo video AI từ prompt (Text-to-Video / Image-to-Video)', render: renderContent },
   'image':         { title: 'Tạo Ảnh',           subtitle: 'Sinh ảnh AI bằng Nano Banana / Imagen qua Google Labs',  render: renderImage },
   'storyboard':    { title: 'Tạo Storyboard',    subtitle: 'Ý tưởng + ảnh tham chiếu → kịch bản phân cảnh (prompt + ảnh) → gửi sang Tạo Video I2V', render: renderStoryboard },
-  'shakker':       { title: 'Ảnh Shakker',       subtitle: 'Sinh ảnh hàng loạt qua Shakker.ai — model + LoRA + ảnh tham chiếu', render: renderShakker },
   'long-video':    { title: 'Video Dài',         subtitle: 'Ghép N cảnh thành video dài liên tục bằng Extend API', render: renderLongVideo },
   'youtube':       { title: 'YouTube → Prompt',  subtitle: 'Phân tích YouTube / TikTok thành storyboard',            render: renderYoutube },
   'script':        { title: 'Ý Tưởng → Prompt',  subtitle: 'Từ kịch bản tiếng Việt sang storyboard prompt — gửi sang Tạo Video hoặc Tạo Ảnh', render: renderScript },
@@ -132,7 +130,6 @@ export async function navigate(pageId, opts = {}) {
       image: '#img-results',
       storyboard: '#sb2-results',
       'long-video': '#lv-progress',
-      shakker: '#shk-results',
     };
     const sel = RESULTS_SEL[pageId];
     if (sel) {
@@ -259,25 +256,26 @@ async function refreshAccounts() {
     store.totalCredits = total;
     $('#topbar-account-count').textContent = enabledCount;
     $('#topbar-credits').textContent = total.toLocaleString('vi-VN');
+    // Sync authoritative DB tier (from BOQ nzlxg) onto window.currentFlowAccount
+    // so Ultra-only controls (8K Upscale, Image Editor) unlock automatically.
+    if (window.currentFlowAccount && window.currentFlowAccount.email) {
+      const curEmail = window.currentFlowAccount.email.trim().toLowerCase();
+      const matched = store.accounts.find(a => (a.email || '').trim().toLowerCase() === curEmail);
+      if (matched && matched.tier) {
+        const prevTier = (window.currentFlowAccount.tier || '').toUpperCase();
+        const nextTier = String(matched.tier).toUpperCase();
+        if (nextTier !== prevTier) {
+          window.currentFlowAccount = { ...window.currentFlowAccount, tier: nextTier };
+          const elAccount = $('#topbar-flow-account');
+          if (elAccount) {
+            elAccount.title = `Flow: ${window.currentFlowAccount.email} (${nextTier})`;
+          }
+          window.dispatchEvent(new CustomEvent('flow_account_changed', { detail: window.currentFlowAccount }));
+        }
+      }
+    }
   } catch (e) {
     console.warn('Failed to load accounts:', e.message);
-  }
-}
-
-async function refreshShakkerPower() {
-  // Roll up usable power across enabled Shakker accounts → topbar chip.
-  try {
-    const r = await api.shakkerAccounts.list();
-    const accts = r.accounts || [];
-    store.shakkerAccounts = accts;
-    const total = accts
-      .filter(a => a.enabled)
-      .reduce((sum, a) => sum + (a.usable_power || 0), 0);
-    store.shakkerPower = total;
-    const elx = $('#topbar-shakker-power');
-    if (elx) elx.textContent = total.toLocaleString('vi-VN');
-  } catch (e) {
-    console.warn('Failed to load Shakker power:', e && e.message);
   }
 }
 
@@ -285,7 +283,20 @@ function setupFlowAccountSync() {
   window.addEventListener('message', (ev) => {
     if (!ev.data || ev.data.source !== 'REDONE_AUTH_HELPER') return;
     if (ev.data.type === 'FLOW_ACCOUNT_DETECTED') {
-      const acc = ev.data.data || {};
+      const rawAcc = ev.data.data || {};
+      // Preserve authoritative DB tier (ULTRA/PRO) if extension DOM scan sent empty/FREE.
+      let mergedTier = (rawAcc.tier || '').toUpperCase();
+      if (rawAcc.email) {
+        const em = rawAcc.email.trim().toLowerCase();
+        const dbMatch = (store.accounts || []).find(a => (a.email || '').trim().toLowerCase() === em);
+        if (dbMatch && dbMatch.tier) {
+          const dbTier = String(dbMatch.tier).toUpperCase();
+          if (dbTier === 'ULTRA' || dbTier === 'PRO' || !mergedTier) {
+            mergedTier = dbTier;
+          }
+        }
+      }
+      const acc = { ...rawAcc, tier: mergedTier || 'FREE' };
       window.currentFlowAccount = acc;
       const elAccount = $('#topbar-flow-account');
       const elChip = $('#topbar-flow-account-chip');
@@ -348,13 +359,6 @@ function autoScanAccounts() {
           .catch((e) => console.warn('Auto-scan Flow accounts failed:', e && e.message));
       }, 3500);
     }
-    // Shakker accounts: independent pool, refreshed via the stored token
-    // (no browser). checkAll() is a harmless no-op when there are none.
-    // Fired slightly later so it doesn't contend with the Flow scan.
-    setTimeout(() => {
-      api.shakkerAccounts.checkAll()
-        .catch((e) => console.warn('Auto-scan Shakker accounts failed:', e && e.message));
-    }, 4500);
   } catch (e) {
     console.warn('autoScanAccounts error:', e);
   }
@@ -580,8 +584,8 @@ function showSessionDeadBanner(d) {
 /**
  * After an update (auto-update or manual zip-replace), the on-disk files are
  * new but Chrome keeps running the OLD unpacked extension until the user
- * reloads it. A version bump that changes the manifest (e.g. v1.2.0 added the
- * shakker.ai content script) WON'T take effect until that reload.
+ * reloads it. A version bump that changes the manifest WON'T take effect
+ * until that reload.
  *
  * Detect "version changed since last boot" via localStorage and show a
  * one-time dismissible reminder. First-ever run records the version silently
@@ -615,7 +619,7 @@ function maybeShowUpdateNotice() {
         class: 'mono',
         style: { background: 'rgba(255,255,255,0.18)', padding: '2px 8px', borderRadius: '99px', margin: '0 4px' },
       }, 'chrome://extensions'),
-      ' → bấm ↻ Reload extension "RedOne Auth Helper", rồi refresh lại tab flow.google.com + shakker.ai.',
+      ' → bấm ↻ Reload extension "RedOne Auth Helper", rồi refresh lại tab flow.google.com.',
     ));
     banner.appendChild(el('button', {
       class: 'btn btn-close',
@@ -644,10 +648,6 @@ function setupWS() {
     showSessionDeadBanner(d || {});
     toast(`Session ${d?.email || ''} hết hạn — login lại trong tab Tài Khoản`, 'error', 10000);
   });
-  // Shakker account pool → keep the topbar power chip live.
-  ws.on('shakker_account_synced', refreshShakkerPower);
-  ws.on('shakker_account_updated', refreshShakkerPower);
-  ws.on('shakker_account_deleted', refreshShakkerPower);
 }
 
 async function checkForUpdate() {
@@ -929,7 +929,7 @@ async function init() {
     // and the user can still try to use OpenCV features.
   }
 
-  await Promise.all([refreshAccounts(), loadSettings(), refreshShakkerPower()]);
+  await Promise.all([refreshAccounts(), loadSettings()]);
 
   // Reveal Team/Quản trị tabs if this user is a Hub lead/admin (no-op when
   // the Hub is disabled). Fire-and-forget so a slow Hub never blocks boot.
@@ -978,7 +978,6 @@ window.__app = {
   store,
   navigate,
   refreshAccounts,
-  refreshShakkerPower,
   refreshHubStatus,
   refreshFeatureNav: renderFeatureNav,
   get currentFlowAccount() { return window.currentFlowAccount || null; },

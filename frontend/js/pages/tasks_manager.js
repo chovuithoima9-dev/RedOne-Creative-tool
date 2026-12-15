@@ -12,7 +12,6 @@ const KIND_LABEL = {
   t2v: 'Tạo Video',
   i2v: 'Tạo Video (I2V)',
   long_video: 'Video Dài',
-  shakker: 'Ảnh Shakker',
   flow_upscale: 'Upscale',
 };
 const KIND_NAV = {
@@ -22,7 +21,6 @@ const KIND_NAV = {
   t2v: 'content',
   i2v: 'content',
   long_video: 'long-video',
-  shakker: 'shakker',
   flow_upscale: 'image',
 };
 // Parent task ids whose nested upscale children are collapsed (hidden).

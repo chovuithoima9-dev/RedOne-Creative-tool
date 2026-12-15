@@ -64,6 +64,75 @@ DEFAULT_USER_AGENT = (
 )
 
 
+def normalize_fife_image_url(url: str, auth_index: str = "0") -> str:
+    """Append `=s0` (original full resolution) and multi-login `authuser` to Google FIFE URLs.
+
+    Mirrors Google Flow's frontend (`_.nOb` + `_.YI`): bare `lh3.googleusercontent.com/asb/...`
+    URLs otherwise redirect to `=s512` (512px thumbnail).
+    """
+    if not url:
+        return url
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except Exception:
+        return url
+    host = (parsed.hostname or "").lower()
+    is_fife = host.endswith("googleusercontent.com") or host.endswith("fife.usercontent.google.com")
+    if not is_fife:
+        return url
+
+    path = parsed.path
+    tail = path.rsplit("/", 1)[-1]
+    if tail and "=" not in tail:
+        path = f"{path}=s0"
+
+    query = parsed.query
+    if auth_index and str(auth_index) != "0":
+        qs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+        if not any(k == "authuser" for k, _ in qs):
+            qs.append(("authuser", str(auth_index)))
+            query = urllib.parse.urlencode(qs)
+
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, query, parsed.fragment))
+
+
+def rewrite_asb_download_url(url: str, auth_index: str = "0", suffix: str = "=d") -> str:
+    """Rewrite Google Flow FIFE `/asb/<token>` URLs to same-origin `flow.google.com/asb/<token>=d`.
+
+    Confirmed from live HAR capture (Entry 110): `https://flow.google.com/asb/<token>=d?authuser=<N>`
+    returns HTTP 200 OK directly with `Content-Disposition: attachment` and full original bytes
+    (including 8K JPEGs and generated media) without cross-origin CORS redirects.
+    """
+    if not url:
+        return url
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except Exception:
+        return url
+    host = (parsed.hostname or "").lower()
+    is_asb_host = (
+        host == "flow.google.com"
+        or host.endswith("googleusercontent.com")
+        or host.endswith("fife.usercontent.google.com")
+    )
+    if not is_asb_host or "/asb/" not in parsed.path:
+        return url
+
+    path = parsed.path
+    tail = path.rsplit("/", 1)[-1]
+    if tail:
+        base_token = tail.split("=", 1)[0]
+        prefix = path[: len(path) - len(tail)]
+        path = f"{prefix}{base_token}{suffix}" if suffix else f"{prefix}{base_token}"
+
+    qs = [(k, v) for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True) if k != "authuser"]
+    if auth_index and str(auth_index) != "0":
+        qs.append(("authuser", str(auth_index)))
+    query = urllib.parse.urlencode(qs)
+
+    return urllib.parse.urlunsplit(("https", "flow.google.com", path, query, ""))
+
+
 def get_sec_ch_ua_headers(user_agent: str) -> dict[str, str]:
     """Derive Sec-Ch-Ua client hint headers from user agent string (parity with G-Labs src.ua_utils)."""
     m = re.search(r"Chrome/(\d+)\.", user_agent)
@@ -221,6 +290,7 @@ class FlowSession:
     ):
         self.account_email = account_email
         self.cookie_str = cookie_str
+        self.cookie_jar: httpx.Cookies = httpx.Cookies()
         self.user_agent = user_agent
 
         # Scraped state from bootstrap
@@ -246,13 +316,28 @@ class FlowSession:
         """
         host_cookies: dict[str, str] = {}
         domain_cookies: dict[str, str] = {}
+        jar = httpx.Cookies()
+        media_domains = (
+            "flow.google.com", ".flow.google.com",
+            ".google.com", "google.com",
+            "lh3.google.com", ".lh3.google.com",
+            ".googleusercontent.com", "googleusercontent.com",
+            ".labs.google", "labs.google",
+        )
 
         for c in cookies:
             name = c.get("name")
             val = c.get("value")
             dom = (c.get("domain") or "").lower().strip()
+            path = c.get("path") or "/"
             if not name or val is None:
                 continue
+
+            if dom in media_domains or dom.endswith(".googleusercontent.com"):
+                try:
+                    jar.set(name, str(val), domain=dom, path=path)
+                except Exception:
+                    pass
 
             if dom in ("flow.google.com", ".flow.google.com"):
                 host_cookies[name] = val
@@ -269,6 +354,7 @@ class FlowSession:
 
         parts = [f"{k}={v}" for k, v in merged.items()]
         self.cookie_str = "; ".join(parts)
+        self.cookie_jar = jar
         log.info(
             f"[{self.account_email}] FlowSession cookies updated: {len(parts)} cookies "
             f"(host_flow={len(host_cookies)}, domain_google={len(domain_cookies)}, "
@@ -371,10 +457,10 @@ class FlowSession:
 
             client = await self._get_client()
 
-            # Ensure source_path matches /u/{auth_index}/ if default
+            # Ensure source_path matches /u/{auth_index}/ for multi-login sessions
             eff_source = source_path
-            if eff_source == "/" and self.auth_index != "0":
-                eff_source = f"/u/{self.auth_index}/"
+            if self.auth_index != "0" and not eff_source.startswith(f"/u/{self.auth_index}/"):
+                eff_source = f"/u/{self.auth_index}{eff_source if eff_source.startswith('/') else '/' + eff_source}"
 
             req_id = random.randint(100000, 999999)
             base_url = (
@@ -474,3 +560,71 @@ class FlowSession:
             }
 
         return {"status": 0, "rpc_result": None, "error": "Max retries exceeded in execute", "chunks": []}
+
+    async def download_media(
+        self,
+        url: str,
+        timeout_s: float = 60.0,
+        is_video: bool = False,
+    ) -> tuple[int, bytes, str]:
+        """Download Flow media (image or video) directly via httpx with domain-scoped Google cookies.
+
+        Priority order for `/asb/<token>` URLs:
+        - Images: `flow.google.com/asb/<token>=d?authuser=<N>` (same-origin full-res download,
+          confirmed in HAR Entry 110) -> `lh3.googleusercontent.com/asb/<token>=s0` -> bare URL.
+        - Videos: `flow.google.com/asb/<token>=d` -> `flow.google.com/asb/<token>=dv` -> bare URL.
+        """
+        candidates: list[str] = []
+        if "/asb/" in (url or ""):
+            same_origin_d = rewrite_asb_download_url(url, self.auth_index, "=d")
+            candidates.append(same_origin_d)
+            if is_video:
+                same_origin_dv = rewrite_asb_download_url(url, self.auth_index, "=dv")
+                if same_origin_dv not in candidates:
+                    candidates.append(same_origin_dv)
+            else:
+                fife_s0 = normalize_fife_image_url(url, self.auth_index)
+                if fife_s0 not in candidates:
+                    candidates.append(fife_s0)
+            if url not in candidates:
+                candidates.append(url)
+        else:
+            norm = url if is_video else normalize_fife_image_url(url, self.auth_index)
+            candidates.append(norm)
+            if norm != url:
+                candidates.append(url)
+
+        headers = {
+            "User-Agent": self.user_agent,
+            "Referer": "https://flow.google.com/",
+            "Accept": (
+                "video/mp4,video/*,*/*;q=0.8"
+                if is_video
+                else "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
+            ),
+        }
+        last_status, last_bytes, last_ct = 0, b"", ""
+        async with httpx.AsyncClient(
+            http2=True,
+            follow_redirects=True,
+            cookies=self.cookie_jar,
+            timeout=httpx.Timeout(timeout_s, connect=15.0),
+        ) as dl_client:
+            for candidate_url in candidates:
+                try:
+                    resp = await dl_client.get(candidate_url, headers=headers)
+                except Exception as e:
+                    log.debug(f"[{self.account_email}] download_media error on {candidate_url[:70]}: {e}")
+                    continue
+                ct = (resp.headers.get("content-type") or "").lower()
+                raw = resp.content or b""
+                last_status, last_bytes, last_ct = resp.status_code, raw, ct
+                is_html = "text/html" in ct or raw.lstrip()[:15].lower().startswith((b"<!doctype", b"<html"))
+                if is_video:
+                    is_img = ct.startswith("image/") or raw.startswith((b"\xff\xd8\xff", b"\x89PNG"))
+                    if resp.status_code == 200 and len(raw) > 10_000 and not is_html and not is_img:
+                        return resp.status_code, raw, ct
+                else:
+                    if resp.status_code == 200 and len(raw) > 100 and not is_html:
+                        return resp.status_code, raw, ct
+        return last_status, last_bytes, last_ct

@@ -22,6 +22,7 @@ const AISANDBOX_BASE = 'https://aisandbox-pa.googleapis.com/v1';
 const MAX_RETRY = 3;
 
 const IMAGE_MODEL_MAP = {
+  nano_banana_3: 'BELUGA_THINKING_MED',
   nano_banana_pro: 'GEM_PIX_2',
   nano_banana_2: 'BELUGA',
   nano_banana_2_1: 'BELUGA',

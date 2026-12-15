@@ -253,8 +253,7 @@ export function icon(name, size = 16) {
 // popup hướng dẫn rõ ràng — thay cho lỗi "Không có account khả dụng" chỉ hiện
 // SAU khi task đã chạy. Async: nếu cache báo không có account thì fetch lại 1
 // lần trước khi chặn (tránh chặn nhầm khi account vừa được sync). Trả về true
-// nếu được phép tạo, false nếu bị chặn (đã hiện popup). KHÔNG dùng cho Shakker
-// (Shakker có tài khoản riêng).
+// nếu được phép tạo, false nếu bị chặn (đã hiện popup).
 export async function ensureFlowAccountOrWarn() {
   const read = () =>
     (window.__app && window.__app.store && window.__app.store.accounts) || [];
@@ -477,7 +476,7 @@ export function openMediaViewer({ url, type = 'image', label = '', downloadUrl =
 
 // Before/after comparison viewer — overlays the upscaled image on top of the
 // original and reveals the original by dragging a vertical divider. Used for
-// Shakker upscale + Flow 2K/4K so the user can judge the gain, with a download
+// Flow 2K/4K upscale so the user can judge the gain, with a download
 // option in the caption. Both images must share the same aspect ratio.
 export function openCompareViewer({
   beforeUrl,

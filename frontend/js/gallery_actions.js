@@ -16,6 +16,29 @@ const selectedPaths = new Set();
 // Ctrl. Stored as a path (not an element) so it survives the grid rebuilds.
 let anchorPath = null;
 
+/**
+ * Determine whether the active (or target) Google Flow account has Google AI Ultra tier.
+ * Checks authoritative DB accounts (`store.accounts`, updated by BOQ `nzlxg`) first,
+ * falling back to `window.currentFlowAccount`.
+ */
+export function isUltraFlowAccount(accountEmail = null) {
+  const accounts = (window.__app && window.__app.store && window.__app.store.accounts) || [];
+  const target = (accountEmail || (window.currentFlowAccount && window.currentFlowAccount.email) || '')
+    .trim().toLowerCase();
+  if (target) {
+    const matched = accounts.find(a => (a.email || '').trim().toLowerCase() === target);
+    if (matched && matched.tier) {
+      return String(matched.tier).toUpperCase().includes('ULTRA');
+    }
+  }
+  const curTier = (window.currentFlowAccount && window.currentFlowAccount.tier) || '';
+  if (String(curTier).toUpperCase().includes('ULTRA')) return true;
+  if (!target) {
+    return accounts.some(a => a.enabled && String(a.tier || '').toUpperCase().includes('ULTRA'));
+  }
+  return false;
+}
+
 /** Set/clear a card's selection in the DOM *and* in the surviving set. */
 function markCard(card, on) {
   card.classList.toggle('selected', on);
@@ -53,7 +76,7 @@ function markCard(card, on) {
  *          'gemini'). Responsible for showing progress + result.
  * @returns {HTMLElement}
  */
-export function makeSelectionToolbar({ getCards, pathOf, onChange, onClearSelected, itemOf, onUpscale, onRemoveWatermark, onSendToI2V, onSendToUpscale, onRegen, onUpscaleVideo, onSelectAll }) {
+export function makeSelectionToolbar({ getCards, pathOf, onChange, onClearSelected, itemOf, onUpscale, onRemoveWatermark, onSendToI2V, onRegen, onUpscaleVideo, onSelectAll }) {
   const counterEl = el('span', { class: 'text-muted text-sm' }, '0 đã chọn');
   // Live overall upscale progress ("Đang upscale 2/5"). Hidden until the
   // page calls toolbar._setUpscaleProgress() with an active batch.
@@ -140,6 +163,10 @@ export function makeSelectionToolbar({ getCards, pathOf, onChange, onClearSelect
   const btn4k = upscaleEnabled
     ? iconBtn('upscale', 'Nâng cấp 4K', () => runUpscale('4k'))
     : null;
+  const btn8k = upscaleEnabled
+    ? iconBtn('upscale', 'Nâng cấp 8K (Ultra)', () => runUpscale('8k'), 'btn-accent')
+    : null;
+  if (btn8k) btn8k.dataset.ultraOnly = '1';
 
   // Watermark removal. Only shown when caller wired an onRemoveWatermark
   // handler (video pages do, image pages don't). The user must say which logo
@@ -170,8 +197,7 @@ export function makeSelectionToolbar({ getCards, pathOf, onChange, onClearSelect
 
   // Regenerate the SELECTED items (overwrite in place, priority over normal
   // gen). Items currently upscaling are skipped — you can't regen a card that's
-  // mid-upscale. Provided by every gallery page (Flow + Shakker pass their own
-  // handler that calls the right retry-items endpoint).
+  // mid-upscale. Provided by every gallery page.
   const regenEnabled = !!(itemOf && onRegen);
   const btnRegen = regenEnabled ? iconBtn('refresh', 'Gen lại', async () => {
     const items = selectedCards().map(itemOf).filter(x => x && x.id != null);
@@ -185,16 +211,6 @@ export function makeSelectionToolbar({ getCards, pathOf, onChange, onClearSelect
     if (skipped > 0) toast(`Bỏ qua ${skipped} ảnh đang upscale`, 'info');
     try { await onRegen(ids); } catch (e) { toast(`Gen lại lỗi: ${e.message}`, 'error'); }
   }) : null;
-
-  // Send SELECTED images to the Shakker Upscale tab (green). Provided by the
-  // image + storyboard pages; the page uploads each to Shakker then opens the
-  // Upscale sub-mode with them preloaded.
-  const sendUpscaleEnabled = !!(itemOf && onSendToUpscale);
-  const btnSendUpscale = sendUpscaleEnabled ? iconBtn('upscale', 'Upscale Shakker', async () => {
-    const ids = selectedCards().map(itemOf).filter(x => x && x.id != null).map(x => x.id);
-    if (!ids.length) return;
-    try { await onSendToUpscale(ids); } catch (e) { toast(`Gửi upscale lỗi: ${e.message}`, 'error'); }
-  }, 'btn-success') : null;
 
   // Video Upscale (Real-ESRGAN AI) — only shown on video gallery pages.
   // Sends selected video paths to the backend for GPU-accelerated upscaling.
@@ -235,12 +251,12 @@ export function makeSelectionToolbar({ getCards, pathOf, onChange, onClearSelect
 
   // Action buttons grouped by purpose (left→right), separated by thin dividers.
   // Empty groups (action not available on this page) collapse so there are no
-  // stray dividers. Colours carry meaning: neutral = normal action, green =
-  // send to Shakker, red = destructive (remove from list, kept last).
+  // stray dividers. Colours carry meaning: neutral = normal action, red =
+  // destructive (remove from list, kept last).
   const actionGroups = [
     [btnRegen],                          // regenerate
-    [btnI2V, btnSendUpscale],            // send to another tab / tool
-    [btn2k, btn4k],                      // Flow upscale 2K / 4K
+    [btnI2V],                            // send to another tab / tool
+    [btn2k, btn4k, btn8k],               // Upscale 2K / 4K (GPU) / 8K (Google Flow)
     [btnUpscaleVideo],                   // Real-ESRGAN video upscale (AI)
     [btnWm],                             // watermark removal (video pages)
     [btnDownload],                       // download
@@ -261,7 +277,14 @@ export function makeSelectionToolbar({ getCards, pathOf, onChange, onClearSelect
     const n = selectedCards().length;
     counterEl.textContent = `${n} đã chọn`;
     const show = n > 0;
-    for (const b of selectionButtons) b.style.display = show ? '' : 'none';
+    const ultraOk = isUltraFlowAccount();
+    for (const b of selectionButtons) {
+      if (b.dataset && b.dataset.ultraOnly === '1') {
+        b.style.display = (show && ultraOk) ? '' : 'none';
+      } else {
+        b.style.display = show ? '' : 'none';
+      }
+    }
   }
 
   const toolbar = el('div', {
@@ -304,6 +327,15 @@ export function makeSelectionToolbar({ getCards, pathOf, onChange, onClearSelect
   }
 
   toolbar._refreshCounter = refreshCounter;
+  // Auto-refresh Ultra-only button visibility when account tier updates via WS nzlxg probe.
+  const _onAcctTierChange = () => {
+    if (!toolbar.isConnected) {
+      window.removeEventListener('flow_account_changed', _onAcctTierChange);
+      return;
+    }
+    refreshCounter();
+  };
+  window.addEventListener('flow_account_changed', _onAcctTierChange);
   // attachCardCheckbox needs the card list (in DOM order) to resolve a
   // Shift+click range.
   toolbar._getCards = getCards;
@@ -421,8 +453,7 @@ export function attachCardCheckbox(card, path, toolbar) {
  * @returns {HTMLElement}
  */
 export function makeRetryFailedButton({ getTaskState, onResetUI, retryFn }) {
-  // retryFn lets non-Flow galleries (e.g. Shakker) swap in their own
-  // retry-failed endpoint. Defaults to the Flow tasks endpoint.
+  // Optional retryFn override; defaults to the Flow tasks endpoint.
   const doRetryFailed = retryFn || ((taskId) => api.tasks.retryFailed(taskId));
   const labelSpan = el('span', null, 'Gen lại lỗi');
   const btn = el('button', {
@@ -504,7 +535,7 @@ export function makeRetryFailedButton({ getTaskState, onResetUI, retryFn }) {
  * @param {number} opts.taskId
  * @param {{id:number, prompt:string}} opts.item  - live store item
  * @param {(itemId:number) => Promise} [opts.retryFn] - defaults to the Flow
- *        retry-items endpoint; Shakker passes its own.
+ *        retry-items endpoint.
  * @returns {HTMLElement}
  */
 export function makePromptEditButton({ taskId, item, retryFn }) {
@@ -576,8 +607,7 @@ function pencilIcon(size = 14) {
 
 
 export function makeItemRetryButton(taskId, itemId, retryFn) {
-  // retryFn lets non-Flow galleries (e.g. Shakker) swap in their own
-  // per-item retry endpoint. Defaults to the Flow tasks endpoint.
+  // Optional retryFn override; defaults to the Flow tasks endpoint.
   const doRetryItem = retryFn || ((iid) => api.tasks.retryItem(iid));
   const btn = el('button', {
     class: 'btn btn-sm btn-warm',

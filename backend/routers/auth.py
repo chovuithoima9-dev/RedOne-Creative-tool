@@ -107,9 +107,6 @@ async def callback(request: Request, code: str = "", state: str = "", error: str
         from ..services import hub_client
         if hub_client.is_enabled():
             await hub_client.verify_and_store(user.get("id_token", ""))
-            # Pull the team's shared account → push the shared Shakker token
-            # into the local account so this member gens zero-login.
-            await hub_client.sync_shared_credentials()
     except Exception:
         log.debug("hub link skipped", exc_info=True)
     return RedirectResponse(url="/", status_code=302)

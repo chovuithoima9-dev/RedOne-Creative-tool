@@ -298,7 +298,3 @@ class TaskQueue:
 
 
 queue = TaskQueue(max_concurrency=2)
-
-# Shakker runs on its OWN independent queue + worker so a Shakker batch and
-# a Flow (image/video/long-video) task execute CONCURRENTLY.
-shakker_queue = TaskQueue(max_concurrency=1)

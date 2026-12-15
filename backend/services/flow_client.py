@@ -589,6 +589,7 @@ class FlowClient:
     
     # Model name mapping for image generation
     IMAGE_MODEL_MAP = {
+        "nano_banana_3": "BELUGA_THINKING_MED",
         "nano_banana_pro": "GEM_PIX_2",
         "nano_banana_2": "BELUGA",
         "nano_banana_2_1": "BELUGA",
@@ -608,10 +609,11 @@ class FlowClient:
     async def generate_image(
         self,
         prompt: str,
-        model_key: str = "nano_banana_pro",
+        model_key: str = "nano_banana_3",
         aspect_ratio: str = "1:1",
         reference_images: list[str] | None = None,
         seed: int | None = None,
+        image_resolution: str = "1k",
     ) -> dict:
         """Generate an image using Google Labs Image FX API.
         

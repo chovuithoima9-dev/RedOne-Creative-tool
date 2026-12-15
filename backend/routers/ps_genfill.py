@@ -130,7 +130,10 @@ async def generate_genfill(
         raise HTTPException(status_code=400, detail="Mask file quá nhỏ hoặc rỗng")
 
     # Validate model
-    valid_models = {"nano_banana_pro", "nano_banana_2", "imagen_4"}
+    valid_models = {
+        "nano_banana_3", "nano_banana_pro", "nano_banana_2", "nano_banana_2_1",
+        "nano_banana_lite", "nano_banana_2_lite", "imagen_4",
+    }
     if model not in valid_models:
         raise HTTPException(status_code=400, detail=f"Model không hợp lệ. Chọn: {', '.join(valid_models)}")
 
@@ -177,27 +180,26 @@ async def generate_genfill(
             model_key=model,
         )
 
-        # Download the result image
+        # Download and persist the result image using FlowClient (handles FIFE cookies + =s0)
         download_url = result.get("download_url", "")
         if not download_url:
             raise HTTPException(status_code=500, detail="Không có URL kết quả từ Flow API")
 
-        import httpx
-        async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as http:
-            resp = await http.get(download_url)
-            if resp.status_code != 200 or len(resp.content) < 500:
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"Download kết quả thất bại (HTTP {resp.status_code})",
-                )
-            result_bytes = resp.content
-
-        # Also save to outputs for reference
         out_dir = OUTPUT_DIR / "ps_genfill"
         out_dir.mkdir(parents=True, exist_ok=True)
         out_name = f"genfill_{int(time.time())}.png"
         out_path = out_dir / out_name
-        await asyncio.to_thread(out_path.write_bytes, result_bytes)
+        ok = await client.download_image(
+            download_url,
+            str(out_path),
+            raw_bytes=result.get("_raw_bytes"),
+        )
+        if not ok or not out_path.exists():
+            raise HTTPException(
+                status_code=500,
+                detail="Download kết quả thất bại",
+            )
+        result_bytes = await asyncio.to_thread(out_path.read_bytes)
 
         # Return as base64
         result_b64 = base64.b64encode(result_bytes).decode("utf-8")

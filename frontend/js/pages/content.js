@@ -4,12 +4,13 @@ import { el, clear, toast, setLoading, icon, makeThumbnail, makeLazyVideoObserve
 import { api } from '../api.js';
 import { tasksStore } from '../tasks_store.js';
 import { makeSelectionToolbar, attachCardCheckbox, makeRetryFailedButton, makePromptEditButton, makeItemRetryButton } from '../gallery_actions.js';
+import { openProjectMediaPicker } from '../project_media_picker.js';
 
 // Form state survives navigation
 const form = {
   mode: 't2v',
   prompts: [''],
-  quality: 'fast',      // mặc định: Veo 3.1 Fast · 10 credit
+  quality: 'lite_lp',   // mặc định: Veo 3.1 Lite (Miễn phí · Ultra)
   aspect: '16:9',
   resolution: '720p',
   duration: 8,
@@ -35,28 +36,55 @@ let _lastViewedTaskId = null;
 // Not persisted — lives for this session; a full reload falls back to defaults.
 const _favByGroup = new Map();
 
-// Duration options per model.
+// Duration options per model (confirmed from Google Flow HTrJv Dec 2026).
 const DURATION_BY_MODEL = {
-  omni_flash: [4, 6, 8, 10],
+  omni_flash: [4, 6, 8, 10, 15],
   lite_lp:    [4, 6, 8],
   lite:       [4, 6, 8],
-  fast:       [4, 6, 8],
-  quality:    [8],
 };
 
-// Active video models from Google Flow
+// Active video models from Google Flow (Veo 3.1 Fast/Quality deprecated in HTrJv)
 const MODELS_FOR_MODE = {
-  t2v: ['lite_lp', 'lite', 'fast', 'quality', 'omni_flash'],
-  i2v: ['lite_lp', 'lite', 'fast', 'quality', 'omni_flash'],
+  t2v: ['lite_lp', 'lite', 'omni_flash'],
+  i2v: ['lite_lp', 'lite', 'omni_flash'],
 };
-// Labels for video models dropdown
+// Labels for video models dropdown (exact Google Flow model names + credit cost)
 const MODEL_LABELS = {
-  lite_lp:    'Veo 3.1 Lite (Lower Priority · Miễn phí)',
-  lite:       'Veo 3.1 – Lite',
-  fast:       'Veo 3.1 – Fast',
-  quality:    'Veo 3.1 – Quality',
-  omni_flash: 'Omni 1.1 Flash',
+  lite_lp:    'Veo 3.1 - Lite [Lower Priority] · 0 credit (Ultra)',
+  lite:       'Veo 3.1 - Lite · 5 credit (Ultra) / 10 credit (Pro·Free)',
+  omni_flash: 'Omni 1.2 Flash · 12–60 credit (4–15s)',
 };
+
+const OMNI_FLASH_CREDITS = { 4: 12, 6: 18, 8: 24, 10: 30, 15: 60 };
+
+function videoCreditInfo(model, duration) {
+  const d = parseInt(duration, 10) || 8;
+  if (model === 'lite_lp') {
+    return {
+      perVideoUltra: 0,
+      perVideoOther: null,
+      durTag: '0 credit',
+      detail: 'Veo 3.1 - Lite [Lower Priority]: 0 credit / video (chỉ gói Ultra)',
+    };
+  }
+  if (model === 'omni_flash') {
+    const cr = OMNI_FLASH_CREDITS[d] || 24;
+    const tierNote = d >= 15 ? ' · chỉ Pro/Ultra' : '';
+    return {
+      perVideoUltra: cr,
+      perVideoOther: cr,
+      durTag: `${cr} credit${tierNote}`,
+      detail: `Omni 1.2 Flash (${d}s): ${cr} credit / video${tierNote}`,
+    };
+  }
+  const tierNote = d < 8 ? ' · 4s/6s chỉ gói Ultra' : '';
+  return {
+    perVideoUltra: 5,
+    perVideoOther: d < 8 ? null : 10,
+    durTag: d < 8 ? '5 credit (Ultra)' : '5 cr Ultra / 10 cr Pro·Free',
+    detail: `Veo 3.1 - Lite (${d}s): 5 credit/video (Ultra) · 10 credit/video (Pro/Free)${tierNote}`,
+  };
+}
 
 function defaultTaskName(prefix = 'video') {
   const d = new Date();
@@ -93,109 +121,68 @@ export function renderContent(root) {
       ),
     ),
     el('div', { class: 'gen-layout' },
-      // LEFT
+      // LEFT — Google Flow-style compact video settings panel
       el('div', { class: 'gen-config' },
         el('div', { class: 'card' },
-          el('div', { class: 'tabs', style: { marginBottom: '16px' } },
-            tabBtn('t2v', 'Text → Video'),
-            tabBtn('i2v', 'Image → Video'),
-          ),
-          el('div', { class: 'field-group' },
+          el('div', { class: 'field-group', style: { marginBottom: '12px' } },
             el('label', { class: 'field-label' }, 'Tên task'),
             el('input', { class: 'input', id: 'cnt-taskname',
               placeholder: 'vd: thien_nhien_4k' }),
-            el('div', { class: 'field-help' },
-              'File sẽ lưu tại outputs/video/<ngày>/<tên_task>/'),
           ),
-          el('div', { class: 'field-group' },
-            el('label', { class: 'field-label' }, 'Model'),
-            // Options populated dynamically — Omni Flash hidden in I2V mode
+          // ── Google Flow-style segmented settings panel ──
+          el('div', { class: 'fc-panel', id: 'cnt-flow-panel' },
+            // 1. Mode: Text -> Video | Image -> Video
+            el('div', { class: 'fc-seg fc-seg-2', id: 'cnt-mode-seg' },
+              tabBtn('t2v', 'Text → Video'),
+              tabBtn('i2v', 'Ảnh → Video'),
+            ),
+            // 2. I2V Image Type: Frames | Ingredients (shown in I2V)
+            el('div', { id: 'cnt-vmode-wrap', style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+              el('div', { class: 'fc-seg fc-seg-2', id: 'cnt-vmode-seg' }),
+              el('div', { class: 'fc-sub-row', id: 'cnt-frames-sub' }),
+            ),
+            // 3. Aspect Ratio: 16:9 | 9:16 (icon over label like Flow)
+            el('div', { class: 'fc-seg fc-seg-2', id: 'cnt-aspect-seg' }),
+            // 4. Model family dropdown (full width like Flow)
             el('select', { class: 'select', id: 'cnt-quality' }),
-            el('div', { class: 'field-help', id: 'cnt-quality-help' }),
+            // 5. Resolution: 720p | 1080p
+            el('div', { class: 'fc-seg fc-seg-2', id: 'cnt-res-seg' }),
+            // 6. Duration: 4s | 6s | 8s (or 4s | 6s | 8s | 10s | 15s for Omni 1.2 Flash)
+            el('div', { class: 'fc-seg fc-seg-3', id: 'cnt-dur-seg' }),
+            // 7. Output count per prompt: x1 | x2 | x3 | x4
+            el('div', { class: 'fc-seg fc-seg-4', id: 'cnt-vpp-seg' }),
+            // 8. Live credit estimate footer (Flow style)
+            el('div', { class: 'fc-credit-foot', id: 'cnt-quality-help' }),
           ),
-          el('div', { class: 'form-row' },
-            el('div', { class: 'field-group' },
-              el('label', { class: 'field-label' }, 'Tỉ lệ'),
-              el('select', { class: 'select', id: 'cnt-aspect' },
-                option('16:9', '16:9 (ngang)'),
-                option('9:16', '9:16 (dọc)'),
-              ),
-            ),
-            el('div', { class: 'field-group' },
-              el('label', { class: 'field-label' }, 'Độ phân giải'),
-              el('select', { class: 'select', id: 'cnt-resolution' },
-                option('720p', '720p HD'),
-                option('1080p', '1080p Full HD'),
-              ),
-            ),
-          ),
-          el('div', { class: 'field-group' },
-            el('label', { class: 'field-label' }, 'Độ dài video'),
-            el('select', { class: 'select', id: 'cnt-duration' }),
-            el('div', { class: 'field-help', id: 'cnt-duration-help' },
-              'Chỉ Omni Flash hỗ trợ tùy chỉnh (4/6/8/10s). Veo 3.1 cố định 8s.'),
-          ),
+          // ── Reference images block (I2V) with Flow Project Picker ──
           el('div', { class: 'field-group', id: 'i2v-image-block' },
-            el('label', { class: 'field-label' }, 'Ảnh tham chiếu (Image-to-Video)'),
-            el('div', { class: 'dropzone', id: 'cnt-dropzone' },
-              el('div', { class: 'dropzone-icon' }, icon('image', 24)),
-              el('div', null, 'Kéo thả NHIỀU ảnh hoặc bấm để chọn'),
-              el('div', { class: 'field-help' },
-                'Ảnh 1 ↔ Prompt 1, Ảnh 2 ↔ Prompt 2... theo thứ tự upload'),
+            el('label', { class: 'field-label' }, 'Ảnh tham chiếu (Project / Máy tính)'),
+            el('div', { class: 'fc-ref-actions' },
+              el('button', {
+                type: 'button',
+                class: 'btn btn-sm btn-primary',
+                id: 'cnt-pick-project-media',
+                title: 'Chọn ảnh đã tạo trong RedOne hoặc Google Flow Project',
+              }, icon('apps', 14), 'Ảnh từ Project'),
+              el('button', {
+                type: 'button',
+                class: 'btn btn-sm',
+                id: 'cnt-pick-local-files',
+                title: 'Tải 1 hoặc nhiều ảnh từ máy tính',
+              }, icon('upload', 14), 'Tải từ máy'),
+            ),
+            el('div', { class: 'dropzone', id: 'cnt-dropzone', style: { padding: '14px 10px' } },
+              el('div', { style: { fontSize: '12.5px', fontWeight: 600 } }, 'Kéo thả nhiều ảnh vào đây'),
+              el('div', { class: 'field-help', style: { margin: '2px 0 0' } },
+                'Ảnh 1 ↔ Prompt 1, Ảnh 2 ↔ Prompt 2…'),
               el('input', { type: 'file', accept: 'image/*', multiple: 'true',
                 id: 'cnt-image-file', style: { display: 'none' } }),
             ),
-            el('div', { class: 'field-group', style: { marginTop: '12px' } },
-              el('label', { class: 'field-label' }, 'Vị trí gán ảnh trong Flow'),
-              el('select', { class: 'select', id: 'cnt-video-mode',
-                onchange: (e) => {
-                  form.videoMode = e.target.value;
-                  const loopWrap = root.querySelector('#cnt-loop-wrap');
-                  if (loopWrap) {
-                    loopWrap.style.display = (form.videoMode === 'components') ? 'none' : 'flex';
-                  }
-                }
-              },
-                el('option', { value: 'start_image', ...(form.videoMode === 'start_image' ? { selected: 'true' } : {}) }, 'Khung hình đầu (Start Frame) — [Chuẩn I2V]'),
-                el('option', { value: 'start_end_image', ...(form.videoMode === 'start_end_image' ? { selected: 'true' } : {}) }, 'Khung hình đầu & cuối (First - Last Frame)'),
-                el('option', { value: 'components', ...(form.videoMode === 'components' ? { selected: 'true' } : {}) }, 'Thành phần tham chiếu (Ingredients / Reference)'),
-              ),
-              el('div', { class: 'field-help' },
-                'G-Labs Flow: Chọn Khung hình đầu để tạo chuyển động từ ảnh; chọn Thành phần để giữ phong cách/nhân vật.'),
-            ),
-            // Loop video (I2V only) — reuse the SAME image as first + last
-            // frame. Lives inside #i2v-image-block → auto-hidden in T2V mode.
-            el('label', {
-              id: 'cnt-loop-wrap',
-              style: {
-                display: form.videoMode === 'components' ? 'none' : 'flex',
-                alignItems: 'center', justifyContent: 'space-between',
-                gap: '12px', marginTop: '12px', padding: '10px 12px',
-                border: '1px solid var(--border)', borderRadius: 'var(--r-md)',
-                background: 'var(--bg-2)', cursor: 'pointer',
-              },
-            },
-              el('div', { style: { lineHeight: '1.35' } },
-                el('div', { style: { fontWeight: 600, fontSize: '13px' } }, 'Loop video'),
-                el('div', { class: 'field-help', style: { margin: 0 } },
-                  'Frame đầu và frame cuối giống nhau.'),
-              ),
-              el('span', { class: 'toggle' },
-                el('input', { type: 'checkbox', id: 'cnt-loop',
-                  ...(form.loop ? { checked: 'true' } : {}),
-                  onchange: (e) => { form.loop = e.target.checked; } }),
-                el('span', { class: 'toggle-track' }),
-              ),
-            ),
+            el('div', { id: 'cnt-ref-pairing', style: { marginTop: '10px' } }),
           ),
-          el('div', { class: 'field-group' },
+          el('div', { class: 'field-group', style: { marginBottom: '12px' } },
             el('label', { class: 'field-label' }, 'Số luồng song song'),
             el('input', { type: 'number', class: 'input', id: 'cnt-concurrent', value: form.concurrent, min: 1, max: 5 }),
-          ),
-          el('div', { class: 'field-group' },
-            el('label', { class: 'field-label' }, 'Số video / prompt'),
-            el('input', { type: 'number', class: 'input', id: 'cnt-count', value: form.videosPerPrompt, min: 1, max: 4 }),
-            el('div', { class: 'field-help' }, '1 prompt tạo ra N video khác nhau (tối đa 4). Xếp thành nhóm để chọn 1 video ưng ý.'),
           ),
           el('div', { style: { display: 'flex', gap: '8px', marginTop: '24px' } },
             el('button', { class: 'btn btn-primary', style: { flex: 1 }, id: 'cnt-start' },
@@ -278,19 +265,18 @@ export function renderContent(root) {
 
   function tabBtn(mode, label) {
     return el('button', {
-      class: `tab ${form.mode === mode ? 'active' : ''}`,
+      type: 'button',
+      class: `fc-seg-btn${form.mode === mode ? ' is-active' : ''}`,
       'data-mode': mode,
-      onclick: (e) => {
+      onclick: () => {
         form.mode = mode;
-        root.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-        e.currentTarget.classList.add('active');
-        root.querySelector('#i2v-image-block').style.display = mode === 'i2v' ? 'block' : 'none';
-        refreshModelDropdown();  // hide/show Omni Flash based on T2V/I2V
+        syncFlowControlsUI();
+        refreshModelDropdown();
         refreshDurationDropdown();
         refreshBulkPromptBlock();
-        refreshList();    // re-render rows (show/hide image thumbs)
+        refreshList();
       },
-    }, label);
+    }, icon(mode === 'i2v' ? 'image' : 'play', 14), label);
   }
 
   function splitBulkPrompts(text) {
@@ -336,7 +322,6 @@ export function renderContent(root) {
   // Populate Model dropdown based on current mode (T2V vs I2V).
   function refreshModelDropdown() {
     const sel = root.querySelector('#cnt-quality');
-    const help = root.querySelector('#cnt-quality-help');
     if (!sel) return;
     const allowed = MODELS_FOR_MODE[form.mode] || MODELS_FOR_MODE.t2v;
     const prev = form.quality;
@@ -344,54 +329,177 @@ export function renderContent(root) {
     for (const m of allowed) {
       sel.appendChild(el('option', { value: m }, MODEL_LABELS[m] || m));
     }
-    // If previous choice no longer allowed (vd Omni Flash khi vào I2V),
-    // fallback sang lite_lp (miễn phí, an toàn nhất)
     form.quality = allowed.includes(prev) ? prev : 'lite_lp';
     sel.value = form.quality;
     updateQualityHelp();
   }
+
   function updateQualityHelp() {
     const help = root.querySelector('#cnt-quality-help');
     if (!help) return;
-    if (form.quality === 'lite_lp') {
-      help.textContent = 'Veo 3.1 Lite LP: Hàng đợi ưu tiên thấp, miễn phí hoàn toàn (không trừ credit Google Flow).';
-    } else if (form.quality === 'omni_flash') {
-      help.textContent = 'Omni Flash hỗ trợ 4/6/8/10s, tốc độ nhanh.';
+    const info = videoCreditInfo(form.quality, form.duration);
+    const promptCount = Math.max(1, form.prompts.filter(p => (p || '').trim()).length || form.prompts.length);
+    const vpp = Math.max(1, Math.min(4, parseInt(form.videosPerPrompt || '1', 10) || 1));
+    const totalVideos = promptCount * vpp;
+    let msg = '';
+    if (info.perVideoUltra === 0) {
+      msg = `Sẽ tiêu tốn 0 credit (${totalVideos} video · chỉ gói Ultra)`;
+    } else if (info.perVideoOther !== null && info.perVideoOther !== info.perVideoUltra) {
+      msg = `Sẽ tiêu tốn ${totalVideos * info.perVideoUltra} credit Ultra / ${totalVideos * info.perVideoOther} credit Pro·Free (${totalVideos} video)`;
     } else {
-      help.textContent = 'Veo 3.1 (Lite / Fast / Quality) tạo video chất lượng cao.';
+      msg = `Sẽ tiêu tốn ${totalVideos * info.perVideoUltra} credit (${totalVideos} video × ${info.perVideoUltra} cr)`;
+    }
+    help.textContent = msg;
+    help.classList.toggle('is-free', info.perVideoUltra === 0);
+  }
+
+  function renderSegmentedControls() {
+    // 1. Mode pills
+    root.querySelectorAll('#cnt-mode-seg .fc-seg-btn').forEach(btn => {
+      btn.classList.toggle('is-active', btn.dataset.mode === form.mode);
+    });
+    const i2vBlock = root.querySelector('#i2v-image-block');
+    if (i2vBlock) i2vBlock.style.display = form.mode === 'i2v' ? 'block' : 'none';
+
+    // 2. Frames | Ingredients (shown only in I2V mode)
+    const vmodeWrap = root.querySelector('#cnt-vmode-wrap');
+    const vmodeSeg = root.querySelector('#cnt-vmode-seg');
+    const framesSub = root.querySelector('#cnt-frames-sub');
+    if (vmodeWrap && vmodeSeg && framesSub) {
+      vmodeWrap.style.display = form.mode === 'i2v' ? 'flex' : 'none';
+      const isIngredients = form.videoMode === 'components';
+      clear(vmodeSeg);
+      vmodeSeg.append(
+        el('button', {
+          type: 'button',
+          class: `fc-seg-btn${!isIngredients ? ' is-active' : ''}`,
+          onclick: () => {
+            if (form.videoMode === 'components') form.videoMode = 'start_image';
+            renderSegmentedControls();
+          },
+        }, icon('image', 14), 'Frames'),
+        el('button', {
+          type: 'button',
+          class: `fc-seg-btn${isIngredients ? ' is-active' : ''}`,
+          onclick: () => {
+            form.videoMode = 'components';
+            form.loop = false;
+            renderSegmentedControls();
+          },
+        }, icon('apps', 14), 'Ingredients'),
+      );
+      clear(framesSub);
+      framesSub.style.display = !isIngredients ? 'flex' : 'none';
+      if (!isIngredients) {
+        const subSeg = el('div', { class: 'fc-seg fc-seg-2', style: { flex: '1' } },
+          el('button', {
+            type: 'button',
+            class: `fc-seg-btn${form.videoMode !== 'start_end_image' ? ' is-active' : ''}`,
+            style: { minHeight: '28px', fontSize: '11.5px' },
+            onclick: () => { form.videoMode = 'start_image'; renderSegmentedControls(); },
+          }, 'Frame đầu'),
+          el('button', {
+            type: 'button',
+            class: `fc-seg-btn${form.videoMode === 'start_end_image' ? ' is-active' : ''}`,
+            style: { minHeight: '28px', fontSize: '11.5px' },
+            onclick: () => { form.videoMode = 'start_end_image'; renderSegmentedControls(); },
+          }, 'Đầu & Cuối'),
+        );
+        const loopBtn = el('button', {
+          type: 'button',
+          class: `btn btn-sm${form.loop ? ' btn-primary' : ' btn-ghost'}`,
+          style: { height: '34px', padding: '0 10px', flexShrink: '0' },
+          title: 'Dùng cùng 1 ảnh làm frame đầu và frame cuối',
+          onclick: () => { form.loop = !form.loop; renderSegmentedControls(); },
+        }, icon('refresh', 13), 'Loop');
+        framesSub.append(subSeg, loopBtn);
+      }
+    }
+
+    // 3. Aspect ratio: 16:9 | 9:16
+    const aspectSeg = root.querySelector('#cnt-aspect-seg');
+    if (aspectSeg) {
+      clear(aspectSeg);
+      aspectSeg.append(
+        el('button', {
+          type: 'button',
+          class: `fc-seg-btn is-tall${form.aspect === '16:9' ? ' is-active' : ''}`,
+          onclick: () => { form.aspect = '16:9'; renderSegmentedControls(); },
+        }, el('span', { class: 'fc-ratio-box fc-ratio-169' }), el('span', null, '16:9')),
+        el('button', {
+          type: 'button',
+          class: `fc-seg-btn is-tall${form.aspect === '9:16' ? ' is-active' : ''}`,
+          onclick: () => { form.aspect = '9:16'; renderSegmentedControls(); },
+        }, el('span', { class: 'fc-ratio-box fc-ratio-916' }), el('span', null, '9:16')),
+      );
+    }
+
+    // 5. Resolution: 720p | 1080p
+    const resSeg = root.querySelector('#cnt-res-seg');
+    if (resSeg) {
+      clear(resSeg);
+      ['720p', '1080p'].forEach(r => {
+        resSeg.appendChild(el('button', {
+          type: 'button',
+          class: `fc-seg-btn${form.resolution === r ? ' is-active' : ''}`,
+          onclick: () => { form.resolution = r; renderSegmentedControls(); },
+        }, r));
+      });
+    }
+
+    // 7. Videos per prompt: x1 | x2 | x3 | x4
+    const vppSeg = root.querySelector('#cnt-vpp-seg');
+    if (vppSeg) {
+      clear(vppSeg);
+      [1, 2, 3, 4].forEach(n => {
+        vppSeg.appendChild(el('button', {
+          type: 'button',
+          class: `fc-seg-btn${form.videosPerPrompt === n ? ' is-active' : ''}`,
+          onclick: () => {
+            form.videosPerPrompt = n;
+            renderSegmentedControls();
+            updateQualityHelp();
+          },
+        }, `x${n}`));
+      });
     }
   }
-  refreshModelDropdown();
 
-  // Restore selects from form
-  root.querySelector('#cnt-aspect').value = form.aspect;
-  root.querySelector('#cnt-resolution').value = form.resolution;
+  function syncFlowControlsUI() {
+    renderSegmentedControls();
+  }
 
-  // Populate duration dropdown based on currently-selected model, and
-  // keep it in sync when the user picks a different model.
+  // Populate duration segmented pills based on currently-selected model
   function refreshDurationDropdown() {
-    const sel = root.querySelector('#cnt-duration');
-    if (!sel) return;
+    const durSeg = root.querySelector('#cnt-dur-seg');
+    if (!durSeg) return;
     const allowed = DURATION_BY_MODEL[form.quality] || [4, 6, 8];
     const prev = form.duration;
-    clear(sel);
-    for (const d of allowed) {
-      sel.appendChild(el('option', { value: String(d) }, `${d} giây`));
-    }
-    // Try to keep the previous choice if still allowed, else fall back to 8s
     form.duration = allowed.includes(prev) ? prev : (allowed.includes(8) ? 8 : allowed[allowed.length - 1]);
-    sel.value = String(form.duration);
+    durSeg.className = `fc-seg fc-seg-${allowed.length}`;
+    clear(durSeg);
+    for (const d of allowed) {
+      const ci = videoCreditInfo(form.quality, d);
+      durSeg.appendChild(el('button', {
+        type: 'button',
+        class: `fc-seg-btn${form.duration === d ? ' is-active' : ''}`,
+        title: `${d} giây · ${ci.durTag}`,
+        onclick: () => {
+          form.duration = d;
+          refreshDurationDropdown();
+        },
+      }, `${d}s`));
+    }
+    updateQualityHelp();
   }
+
+  refreshModelDropdown();
+  syncFlowControlsUI();
   refreshDurationDropdown();
   root.querySelector('#cnt-quality').addEventListener('change', (e) => {
     form.quality = e.target.value;
-    updateQualityHelp();
     refreshDurationDropdown();
   });
-  root.querySelector('#cnt-duration').addEventListener('change', (e) => {
-    form.duration = parseInt(e.target.value, 10) || 8;
-  });
-  root.querySelector('#i2v-image-block').style.display = form.mode === 'i2v' ? 'block' : 'none';
   refreshBulkPromptBlock();
 
   // Live update of help text as user types
@@ -666,30 +774,71 @@ export function renderContent(root) {
       list.appendChild(row);
     });
     countEl.textContent = `${form.prompts.length} prompt${form.prompts.length > 1 ? 's' : ''}`;
+    updateQualityHelp();
     if (_scroller) _scroller.scrollTop = _scrollTop;
   }
   refreshList();
 
-  // Pick / replace a single image for a specific prompt row
+  // Append images chosen from the Project Media Picker into form.refs
+  function appendProjectImages(pickedList) {
+    if (!Array.isArray(pickedList) || !pickedList.length) return;
+    while (form.prompts.length < form.refs.length + pickedList.length) {
+      form.prompts.push('');
+    }
+    for (const item of pickedList) {
+      let idx = form.refs.findIndex(x => !x);
+      if (idx < 0) idx = form.refs.length;
+      form.refs[idx] = {
+        path: item.path,
+        previewUrl: item.url,
+        name: item.name || 'project_image',
+      };
+      if (item.prompt && !(form.prompts[idx] || '').trim()) {
+        form.prompts[idx] = item.prompt;
+      }
+    }
+    refreshList();
+    refreshRefPairing();
+    refreshBulkPromptBlock();
+    toast(`Đã nạp ${pickedList.length} ảnh từ Project`, 'success');
+  }
+
+  // Pick / replace a single image for a specific prompt row (Project picker + local upload)
   function pickImageForRow(idx) {
-    const inp = document.createElement('input');
-    inp.type = 'file'; inp.accept = 'image/*';
-    inp.onchange = async () => {
-      const file = inp.files[0];
-      if (!file) return;
-      try {
-        const r = await api.content.uploadImage(file);
+    openProjectMediaPicker({
+      multiple: false,
+      flowAccountEmail: (window.currentFlowAccount && window.currentFlowAccount.email) || null,
+      onPick: (items) => {
+        const it = items && items[0];
+        if (!it) return;
         form.refs[idx] = {
-          path: r.path,
-          previewUrl: await makeThumbnail(file),
-          name: file.name,
+          path: it.path,
+          previewUrl: it.url,
+          name: it.name || 'project_image',
         };
+        if (it.prompt && !(form.prompts[idx] || '').trim()) {
+          form.prompts[idx] = it.prompt;
+        }
         refreshList();
         refreshRefPairing();
         toast(`Đã gán ảnh cho prompt ${idx + 1}`, 'success');
-      } catch (e) { toast(e.message, 'error'); }
-    };
-    inp.click();
+      },
+      onUploadFiles: async (files) => {
+        const file = files && files[0];
+        if (!file) return;
+        try {
+          const r = await api.content.uploadImage(file);
+          form.refs[idx] = {
+            path: r.path,
+            previewUrl: await makeThumbnail(file),
+            name: file.name,
+          };
+          refreshList();
+          refreshRefPairing();
+          toast(`Đã gán ảnh cho prompt ${idx + 1}`, 'success');
+        } catch (e) { toast(e.message, 'error'); }
+      },
+    });
   }
 
   root.querySelector('#cnt-add').addEventListener('click', () => {
@@ -710,9 +859,22 @@ export function renderContent(root) {
     fi.click();
   });
 
-  // Multi-image dropzone — each upload appends to the next empty slot in form.refs
+  // Multi-image dropzone + Project Media Picker buttons
   const dz = root.querySelector('#cnt-dropzone');
   const fi = root.querySelector('#cnt-image-file');
+  const pickProjBtn = root.querySelector('#cnt-pick-project-media');
+  const pickLocalBtn = root.querySelector('#cnt-pick-local-files');
+  if (pickProjBtn) {
+    pickProjBtn.addEventListener('click', () => {
+      openProjectMediaPicker({
+        multiple: true,
+        flowAccountEmail: (window.currentFlowAccount && window.currentFlowAccount.email) || null,
+        onPick: appendProjectImages,
+        onUploadFiles: (files) => handleFiles(files),
+      });
+    });
+  }
+  if (pickLocalBtn) pickLocalBtn.addEventListener('click', () => fi.click());
   dz.addEventListener('click', () => fi.click());
   ['dragover', 'dragleave', 'drop'].forEach(ev => {
     dz.addEventListener(ev, e => {
@@ -768,11 +930,8 @@ export function renderContent(root) {
     if (pairs.length === 0) return toast('Cần ít nhất 1 prompt', 'warning');
 
     form.quality = root.querySelector('#cnt-quality').value;
-    form.aspect = root.querySelector('#cnt-aspect').value;
-    form.resolution = root.querySelector('#cnt-resolution').value;
-    form.duration = parseInt(root.querySelector('#cnt-duration').value || '8', 10);
     form.concurrent = parseInt(root.querySelector('#cnt-concurrent').value || '1', 10);
-    form.videosPerPrompt = Math.max(1, Math.min(4, parseInt(root.querySelector('#cnt-count').value || '1', 10)));
+    form.videosPerPrompt = Math.max(1, Math.min(4, parseInt(form.videosPerPrompt || '1', 10)));
 
     let ref_images = null;
     if (form.mode === 'i2v') {
@@ -808,7 +967,7 @@ export function renderContent(root) {
         concurrent: form.concurrent,
         videos_per_prompt: form.videosPerPrompt,
         reference_images: ref_images,
-        video_mode: form.mode === 'i2v' ? (root.querySelector('#cnt-video-mode')?.value || form.videoMode || 'start_image') : 'start_image',
+        video_mode: form.mode === 'i2v' ? (form.videoMode || 'start_image') : 'start_image',
         loop: form.mode === 'i2v' && (form.loop || form.videoMode === 'start_end_image'),
         task_name: taskName,
         flow_account_email: targetFlowEmail,
@@ -1417,9 +1576,7 @@ export function renderContent(root) {
         form.mode = 'i2v';
         form.prompts = arr.map(x => x.prompt || '');
         form.refs = arr.map(x => (x.path ? { path: x.path, previewUrl: x.url || '', name: x.name || 'scene' } : null));
-        root.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.mode === 'i2v'));
-        const i2vBlock = root.querySelector('#i2v-image-block');
-        if (i2vBlock) i2vBlock.style.display = 'block';
+        syncFlowControlsUI();
         refreshModelDropdown();
         refreshDurationDropdown();
         refreshBulkPromptBlock();

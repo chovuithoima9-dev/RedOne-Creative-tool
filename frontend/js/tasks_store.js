@@ -113,8 +113,7 @@ export const tasksStore = {
       status: 'running',
       aspect: meta.aspect || '1:1',
       model: meta.model || '',
-      // Sub-type within a kind: shakker tasks are either gen (false) or upscale
-      // (true). Lets the Shakker page keep the two galleries independent.
+      // Sub-type within a kind (e.g. upscale tasks).
       upscale: !!meta.upscale,
       // Video-gen only: how many videos each prompt produced (1..4). The
       // content gallery groups every N contiguous items as one prompt's
@@ -338,7 +337,7 @@ export const tasksStore = {
   /**
    * Point an item at its newly-saved prompt. Needed because only the image
    * path echoes `prompt` back over WS (item_status/item_completed); on the
-   * video + Shakker galleries the card renders the STORE's copy, which was
+   * video gallery the card renders the STORE's copy, which was
    * seeded once at register() — without this it would keep showing the old
    * text after an edit.
    */
@@ -424,6 +423,7 @@ export const tasksStore = {
           error: isErr ? (it.error_message || 'Lỗi') : null,
           error_detail: it.error_message || null,
           media_id: extra.media_id || null,
+          workflow_id: extra.workflow_id || null,
           upscale_status: extra.upscale_status || null,
           upscale_path: extra.upscale_path || null,
           upscale_url: upUrl,
@@ -548,9 +548,10 @@ ws.on('item_completed', (d) => {
   // image. /files/ StaticFiles ignores the query string.
   it.output_url = pathToUrl(d.output_path) + (d.output_path ? `?v=${Date.now()}` : '');
   it.output_path = d.output_path;
-  // Carry media_id through so the gallery's upscale button (2K/4K) can
-  // pass it to the backend without an extra DB lookup.
+  // Carry media_id + workflow_id through so upscale and direct AI editor
+  // can pass them to the backend without an extra DB lookup.
   if (d.media_id) it.media_id = d.media_id;
+  if (d.workflow_id) it.workflow_id = d.workflow_id;
   notify(d.task_id);
 });
 

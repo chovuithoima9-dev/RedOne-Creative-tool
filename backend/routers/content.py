@@ -26,10 +26,10 @@ router = APIRouter(prefix="/api/content", tags=["content"])
 class StartTaskRequest(BaseModel):
     mode: str  # "t2v" | "i2v"
     prompts: list[str]
-    quality: str = "fast"            # omni_flash | lite | fast | quality | lite_lp
+    quality: str = "lite_lp"         # lite_lp | lite | omni_flash (legacy: fast | quality)
     aspect_ratio: str = "16:9"
     resolution: str = "720p"
-    duration: int = 8                # 4 | 6 | 8 | 10 (10 only for omni_flash)
+    duration: int = 8                # 4 | 6 | 8 | 10 | 15 (10/15 for omni_flash)
     concurrent: int = 1
     videos_per_prompt: int = 1       # 1..4 — số video tạo cho mỗi prompt (i2v: cùng 1 ảnh → N video)
     reference_images: Optional[list[str]] = None  # uploaded image paths
@@ -300,10 +300,10 @@ async def generate_content_item(client, task: dict, item: dict) -> bool:
         duration_s = int(task.get("duration") or 8)
         if is_components:
             # Reference-to-Video (Ingredients / Components).
-            model_key = r2v_model_for(eff_quality)
+            model_key = r2v_model_for(eff_quality, duration_s)
         elif is_loop:
-            # Interpolation model (first+last frame). Omni Flash has none → lite_lp.
-            model_key = interpolation_model_for(eff_quality)
+            # Interpolation model (first+last frame via nprQif).
+            model_key = interpolation_model_for(eff_quality, duration_s)
         else:
             model_key = video_model_for(eff_quality, mode, duration_s)
 

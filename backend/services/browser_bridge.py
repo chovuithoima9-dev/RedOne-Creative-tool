@@ -175,6 +175,8 @@ class BrowserBridge:
         self._ext_last_credits: Optional[int] = None
         # Multi-account extension tracking: email -> {last_seen, status, url, tier, credits}
         self._connected_accounts: dict[str, dict] = {}
+        # Authoritative quota from BOQ `nzlxg` RPC: email -> (tier, credits, ts)
+        self._verified_quotas: dict[str, tuple[str, Optional[int], float]] = {}
         # Server-driven session commands — queued by backend, consumed by
         # extension on next poll. Commands: clear_cookies, reload_tab,
         # navigate_toggle, delay.
@@ -204,9 +206,17 @@ class BrowserBridge:
                 self._ext_last_url = url
             if clean_email:
                 self._ext_last_email = clean_email
-            if tier:
-                self._ext_last_tier = tier.strip().upper()
-            if credits is not None:
+            verified = self._verified_quotas.get(clean_email) if clean_email else None
+            dom_tier = tier.strip().upper() if tier else ""
+            if verified and verified[0] in ("ULTRA", "PRO", "FREE"):
+                self._ext_last_tier = verified[0]
+            elif dom_tier in ("ULTRA", "PRO"):
+                self._ext_last_tier = dom_tier
+            elif dom_tier == "FREE" and self._ext_last_tier not in ("ULTRA", "PRO"):
+                self._ext_last_tier = "FREE"
+            if verified and verified[1] is not None:
+                self._ext_last_credits = verified[1]
+            elif credits is not None:
                 self._ext_last_credits = credits
         else:
             # Only downgrade status if we haven't seen a ready tab in 10s
@@ -220,18 +230,54 @@ class BrowserBridge:
                 self._ext_last_credits = None
 
         if clean_email:
+            verified = self._verified_quotas.get(clean_email)
+            prev = self._connected_accounts.get(clean_email) or {}
+            dom_tier = tier.strip().upper() if tier else ""
+            if verified and verified[0] in ("ULTRA", "PRO", "FREE"):
+                eff_tier = verified[0]
+            elif dom_tier in ("ULTRA", "PRO"):
+                eff_tier = dom_tier
+            elif prev.get("tier") in ("ULTRA", "PRO"):
+                eff_tier = prev["tier"]
+            else:
+                eff_tier = dom_tier or prev.get("tier") or "FREE"
+            eff_credits = verified[1] if (verified and verified[1] is not None) else (
+                credits if credits is not None else prev.get("credits")
+            )
             self._connected_accounts[clean_email] = {
                 "last_seen": now,
                 "status": status,
                 "url": url,
-                "tier": (tier or "FREE").strip().upper(),
-                "credits": credits,
+                "tier": eff_tier,
+                "credits": eff_credits,
             }
 
         # Prune accounts not seen in > 120s
         expired = [em for em, d in self._connected_accounts.items() if (now - d["last_seen"]) > 120.0]
         for em in expired:
             self._connected_accounts.pop(em, None)
+
+    def set_verified_account_quota(
+        self,
+        email: str,
+        tier: str,
+        credits: Optional[int] = None,
+    ) -> None:
+        """Record authoritative subscription tier/credits verified via BOQ `nzlxg` RPC."""
+        clean = (email or "").strip().lower()
+        clean_tier = (tier or "FREE").strip().upper()
+        if not clean or clean_tier not in ("ULTRA", "PRO", "FREE"):
+            return
+        now = time.time()
+        self._verified_quotas[clean] = (clean_tier, credits, now)
+        if self._ext_last_email == clean:
+            self._ext_last_tier = clean_tier
+            if credits is not None:
+                self._ext_last_credits = credits
+        if clean in self._connected_accounts:
+            self._connected_accounts[clean]["tier"] = clean_tier
+            if credits is not None:
+                self._connected_accounts[clean]["credits"] = credits
 
     def get_active_account_email(self) -> Optional[str]:
         """Return the Google account email detected from the active Flow tab, if any."""
@@ -251,13 +297,33 @@ class BrowserBridge:
             return None
         return self._ext_last_credits
 
-    def get_active_project_id(self) -> Optional[str]:
-        """Extract project ID from the last reported tab URL if available."""
-        if not self._ext_last_url:
+    def get_active_project_id(self, account_email: Optional[str] = None) -> Optional[str]:
+        """Extract project ID from the last reported tab URL (scoped to account_email if available)."""
+        url = ""
+        if account_email:
+            info = self._connected_accounts.get(account_email.strip().lower())
+            if info:
+                url = info.get("url") or ""
+        url = url or self._ext_last_url
+        if not url:
             return None
         import re
-        m = re.search(r"/project/([a-zA-Z0-9_-]{36})", self._ext_last_url)
+        m = re.search(r"/project/([a-zA-Z0-9_-]{36})", url)
         return m.group(1) if m else None
+
+    def get_active_auth_index(self, account_email: Optional[str] = None) -> str:
+        """Extract Google multi-login `/u/<N>` index from the active Flow tab URL (defaults to '0')."""
+        url = ""
+        if account_email:
+            info = self._connected_accounts.get(account_email.strip().lower())
+            if info:
+                url = info.get("url") or ""
+        url = url or self._ext_last_url
+        if not url:
+            return "0"
+        import re
+        m = re.search(r"/u/(\d+)", url)
+        return m.group(1) if m else "0"
 
     def bump_liveness(self) -> None:
         """Refresh the 'extension is alive' timestamp WITHOUT touching
@@ -479,15 +545,19 @@ class BrowserBridge:
         site_key: str = "",
         action: str = "VIDEO_GENERATION",
         account_email: Optional[str] = None,
+        project_id: str = "",
     ) -> str:
         """Ask the extension to harvest a fresh reCAPTCHA token from a
         labs.google tab. site_key="" → extension auto-discovers it.
 
         Returns the token string. Raises if extension errors out.
         """
+        payload = {"site_key": site_key, "action": action}
+        if project_id:
+            payload["project_id"] = project_id
         result = await self._enqueue_and_wait(
             "recaptcha",
-            {"site_key": site_key, "action": action},
+            payload,
             target_account_email=account_email,
         )
         token = result.get("token")
@@ -505,10 +575,9 @@ class BrowserBridge:
         response_mode: str = "json",   # "json" | "text" | "arraybuffer"
         timeout_ms: int = 60000,
         account_email: Optional[str] = None,
+        credentials: Optional[str] = None,
     ) -> dict:
-        """Run a fetch from inside the user's labs.google tab. The
-        request carries the user's session cookies automatically
-        (`credentials: "include"` on the JS side)."""
+        """Run a fetch from inside the user's labs.google tab."""
         payload = {
             "url": url,
             "method": method,
@@ -517,6 +586,8 @@ class BrowserBridge:
             "response_mode": response_mode,
             "timeout_ms": timeout_ms,
         }
+        if credentials:
+            payload["credentials"] = credentials
         return await self._enqueue_and_wait(
             "proxy_fetch",
             payload,
@@ -584,6 +655,7 @@ class BrowserBridge:
         body: Optional[str] = None,
         timeout_ms: int = 120000,
         account_email: Optional[str] = None,
+        credentials: Optional[str] = None,
     ) -> tuple[int, bytes, dict]:
         """Convenience wrapper for binary downloads (video/image bytes).
         Returns (status, raw_bytes, headers).
@@ -596,6 +668,7 @@ class BrowserBridge:
             response_mode="arraybuffer",
             timeout_ms=timeout_ms,
             account_email=account_email,
+            credentials=credentials,
         )
         if result.get("error"):
             raise RuntimeError(f"proxy_fetch_binary {url}: {result['error']}")

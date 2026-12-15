@@ -1,16 +1,14 @@
 """Translate raw API / network errors into clear, user-facing Vietnamese.
 
 The generator surfaces a lot of low-level error strings to the gallery
-(Google Flow JSON blobs, reCAPTCHA / 429 throttle bodies, Shakker/Liblib
-responses, …). End users can't act on
-`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}`.
+(Google Flow JSON blobs, reCAPTCHA / 429 throttle bodies, …). End users can't
+act on `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}`.
 
-`friendly_error()` (Google Flow) and `friendly_shakker_error()` (Shakker)
-map the most common failure signatures to a short, plain-Vietnamese message
-that says WHAT happened, whether it's TEMPORARY or PERMANENT, and the exact
-NEXT STEP. The original raw string is preserved by the caller (broadcast as
-`error_detail`, kept in app.log) so debugging info is never lost — this only
-changes what's shown on the card.
+`friendly_error()` (Google Flow) maps the most common failure signatures to a
+short, plain-Vietnamese message that says WHAT happened, whether it's TEMPORARY
+or PERMANENT, and the exact NEXT STEP. The original raw string is preserved by
+the caller (broadcast as `error_detail`, kept in app.log) so debugging info is
+never lost — this only changes what's shown on the card.
 
 Ordering matters: buckets are checked most-specific → most-generic and the
 FIRST match wins. In particular the transient reCAPTCHA/throttle bucket is
@@ -38,6 +36,13 @@ def friendly_error(raw: str) -> str:
 
     def has(*subs: str) -> bool:
         return any(sub in low for sub in subs)
+
+    # ── Flow tab not inside a project (grecaptcha.enterprise not loaded) ──
+    if has("grecaptcha.enterprise not loaded", "grecaptcha not ready", "chưa mở vào một dự án"):
+        return (
+            "Tab flow.google.com chưa mở vào Dự án nên chưa tải được xác thực "
+            "(reCAPTCHA). Hãy bấm mở 1 dự án bất kỳ trên tab flow.google.com rồi bấm 'Gen lại'."
+        )
 
     # ── reCAPTCHA / bot-detection / transient rate throttle (TEMPORARY) ──
     # CHECK BEFORE the daily-quota bucket. Google's transient throttle is a
@@ -192,118 +197,6 @@ def friendly_error(raw: str) -> str:
         )
 
     # Fallback: show the raw error (trimmed) so nothing is hidden.
-    trimmed = s.strip()
-    if len(trimmed) > 300:
-        trimmed = trimmed[:300] + "…"
-    return trimmed or "Lỗi không xác định."
-
-
-def friendly_shakker_error(raw: str) -> str:
-    """Shakker-specific error mapping.
-
-    Kept separate from `friendly_error()` because Shakker (Liblib AI) has
-    its own vocabulary — "power" instead of credits, possible Chinese
-    error strings from the backend — and its remedies differ (re-login at
-    shakker.ai, top up power, switch shakker account). Used by
-    routers/shakker.py and services/shakker_client.py.
-    """
-    if not raw:
-        return "Lỗi không xác định."
-    s = str(raw)
-    low = s.lower()
-
-    def has(*subs: str) -> bool:
-        return any(sub in low for sub in subs)
-
-    # ── Insufficient power / credits ──
-    # Shakker calls credits "power" (Chinese backend: 积分 / 算力 / 余额不足).
-    if has("insufficient", "not enough", "power not", "余额不足", "积分不足",
-           "算力不足", "power 不足", "no power", "hết power", "không đủ power",
-           "lack of power", "insufficient power"):
-        return (
-            "Tài khoản Shakker đã hết power (tín dụng để tạo ảnh). Nạp thêm "
-            "power tại shakker.ai, hoặc đổi sang tài khoản Shakker khác trong "
-            "Cài đặt."
-        )
-
-    # ── Token / session expired ──
-    if has("phiên shakker", "token", "hết hạn", "expired", "401", "403",
-           "unauthorized", "未登录", "登录", "登陆", "请登录", "not logged"):
-        return (
-            "Phiên đăng nhập Shakker đã hết hạn. Mở tab shakker.ai trong "
-            "Chrome và đăng nhập lại — extension sẽ tự đồng bộ token mới — "
-            "rồi gen lại."
-        )
-
-    # ── Safety / NSFW / illegal content (PERMANENT for this prompt) ──
-    if has("nsfw", "illegal", "sensitive", "敏感", "违规", "违法", "safety",
-           "blocked", "content policy", "色情", "审核"):
-        return (
-            "Ảnh bị Shakker chặn vì nội dung nhạy cảm / vi phạm chính sách. "
-            "Sửa lại prompt rồi gen lại — gen lại y nguyên sẽ vẫn lỗi."
-        )
-
-    # ── Rate limit / too frequent (TEMPORARY) ──
-    # NOTE: must NOT use the bare substring "rate" — the word "generate"
-    # contains it, so any "...generate..." error would false-match here.
-    if has("rate limit", "ratelimit", "rate-limit", "too many", "too frequent",
-           "频繁", "429", "请求过于", "limit exceeded"):
-        return (
-            "Shakker đang giới hạn tốc độ (gửi yêu cầu quá nhanh). Đây là lỗi "
-            "tạm thời — chờ vài giây rồi bấm 'Gen lại'."
-        )
-
-    # ── Model / LoRA unavailable ──
-    if has("not found", "404", "model not", "lora", "已下架", "不存在",
-           "removed", "unavailable model"):
-        return (
-            "Model hoặc LoRA đã chọn không còn khả dụng (có thể tác giả đã gỡ "
-            "khỏi Shakker). Chọn model/LoRA khác rồi gen lại."
-        )
-
-    # ── Timeout ──
-    if has("timeout", "timed out", "hết thời gian", "deadline", "超时"):
-        return (
-            "Quá thời gian chờ Shakker phản hồi (server có thể đang đông). "
-            "Bấm 'Gen lại' để thử lại."
-        )
-
-    # ── Network ──
-    if has("failed to fetch", "connection", "connect", "network", "econn",
-           "getaddrinfo", "ssl", "unreachable", "name resolution",
-           "không phải json", "lỗi mạng"):
-        return (
-            "Không kết nối được tới Shakker. Kiểm tra Internet/VPN rồi bấm "
-            "'Gen lại'."
-        )
-
-    # ── Server error ──
-    if has("máy chủ", "500", "502", "503", "internal", "服务器", "unavailable",
-           "server error"):
-        return (
-            "Shakker đang lỗi tạm thời ở phía máy chủ. Chờ vài giây rồi bấm "
-            "'Gen lại'."
-        )
-
-    # ── Generic generation failure — Shakker code 1020003 "Fail to generate the
-    # image due to unexpected reasons". Their catch-all when the pipeline fails
-    # for an unspecified reason: usually transient server-side, sometimes a
-    # prompt/model/LoRA combo. Retryable. ──
-    if has("1020003", "unexpected reason", "fail to generate", "failed to generate"):
-        return (
-            "Shakker tạo ảnh thất bại (lỗi phía máy chủ Shakker, thường tạm "
-            "thời). Bấm 'Gen lại' để thử lại. Nếu cùng prompt cứ lỗi lặp lại, "
-            "thử đổi/sửa prompt, đổi model hoặc LoRA."
-        )
-
-    # ── Download failed ──
-    if has("tải ảnh", "download", "tải", "save"):
-        return (
-            "Đã tạo xong nhưng tải ảnh kết quả thất bại. Bấm 'Gen lại' để "
-            "thử lại."
-        )
-
-    # Fallback — trimmed raw.
     trimmed = s.strip()
     if len(trimmed) > 300:
         trimmed = trimmed[:300] + "…"

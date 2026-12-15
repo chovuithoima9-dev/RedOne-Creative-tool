@@ -24,6 +24,7 @@ lives in the queue until either the extension picks it up + posts a result,
 or it expires after `TASK_TTL_S`.
 """
 from __future__ import annotations
+import asyncio
 import json
 import logging
 import time
@@ -37,6 +38,27 @@ router = APIRouter(prefix="/sync", tags=["sync-bridge"])
 
 XOR_KEY = 0x5A
 TASK_TTL_S = 120.0
+_QUOTA_PROBE_TTL_S = 600.0
+_quota_probed_at: dict[str, float] = {}
+_quota_probing: set[str] = set()
+
+
+async def _probe_account_quota_bg(email: str) -> None:
+    """One-shot background BOQ `nzlxg` probe so Ultra/Pro tier is auto-detected
+    reliably even when credits < 500 and DOM shows no tier badge."""
+    try:
+        from ..services.flow_client_bridge import BridgeFlowClient
+        client = BridgeFlowClient(account_email=email)
+        info = await client.check_credits()
+        if isinstance(info, dict) and "remainingCredits" in info:
+            log.info(
+                f"[SYNC] Auto-verified Flow quota for {email}: "
+                f"tier={info.get('tier')}, credits={info.get('remainingCredits')}"
+            )
+    except Exception as e:
+        log.debug(f"[SYNC] Background quota probe skipped for {email}: {e}")
+    finally:
+        _quota_probing.discard(email)
 
 
 # ── XOR codec (parity with extension/background.js) ─────────────────
@@ -203,20 +225,16 @@ async def next_task(
                 
                 incoming_tier = tab_tier.upper() if tab_tier else ""
                 current_tier = (acc.get("tier") or "FREE").upper()
-                current_credits = acc.get("credit") or 0
-                if incoming_tier:
-                    if incoming_tier in ("ULTRA", "PRO") and incoming_tier != current_tier:
-                        update_kwargs["tier"] = incoming_tier
-                        need_update = True
-                    elif incoming_tier == "FREE" and current_tier in ("ULTRA", "PRO"):
-                        # If credits >= 500, it is guaranteed a paid Ultra/Pro subscription. Never downgrade to FREE.
-                        effective_credits = parsed_credits if parsed_credits is not None else current_credits
-                        if effective_credits < 500:
-                            update_kwargs["tier"] = "FREE"
-                            need_update = True
-                    elif incoming_tier != current_tier:
-                        update_kwargs["tier"] = incoming_tier
-                        need_update = True
+                # Heuristic DOM scans from extension must NEVER downgrade a verified
+                # ULTRA/PRO tier to FREE (e.g. Ultra account with <500 credits left).
+                # Authoritative tier updates come from BOQ `nzlxg` RPC (`check_credits`).
+                update_kwargs.pop("tier", None)
+                if incoming_tier in ("ULTRA", "PRO") and incoming_tier != current_tier:
+                    update_kwargs["tier"] = incoming_tier
+                    need_update = True
+                elif incoming_tier == "FREE" and not acc.get("tier"):
+                    update_kwargs["tier"] = "FREE"
+                    need_update = True
 
                 if parsed_credits is not None and acc.get("credit") != parsed_credits:
                     need_update = True
@@ -235,6 +253,18 @@ async def next_task(
                         "credit": updated_acc.get("credit"),
                         "enabled": bool(updated_acc.get("enabled")),
                     })
+
+            # Trigger one-shot authoritative BOQ `nzlxg` quota check in background
+            # so ULTRA/PRO accounts are recognized immediately after Chrome connects.
+            now_ts = time.time()
+            if (
+                tab_status == "ready"
+                and clean_email not in _quota_probing
+                and (now_ts - _quota_probed_at.get(clean_email, 0.0)) > _QUOTA_PROBE_TTL_S
+            ):
+                _quota_probed_at[clean_email] = now_ts
+                _quota_probing.add(clean_email)
+                asyncio.create_task(_probe_account_quota_bg(clean_email))
         except Exception as ex:
             log.warning(f"Error auto-syncing tab account {clean_email}: {ex}")
 
@@ -290,77 +320,6 @@ async def task_result(request: Request):
         log.debug(f"task-result for unknown/expired task_id={task_id}")
         return {"ok": False, "reason": "task expired or unknown"}
     return {"ok": True}
-
-
-@router.post("/shakker-account")
-async def shakker_account_sync(request: Request):
-    """Extension forwards shakker.ai auth state here.
-
-    Payload is the envelope-wrapped `{user_uuid, token, email?, user_id?,
-    account_id?, webid?}` object. Upserts into `shakker_accounts` table
-    keyed by `user_uuid`.
-
-    Bypasses the OAuth auth gate (lives under `/sync/`) for the same
-    reason the Flow bridge endpoints do — extensions can't carry the
-    @redone.vn OAuth session, and the local-only bind already constrains
-    callers to processes on this machine.
-    """
-    from datetime import datetime
-    from ..database import db
-
-    raw = await request.json()
-    try:
-        payload = unwrap(raw)
-    except Exception as e:
-        raise HTTPException(400, f"bad envelope: {e}")
-
-    user_uuid = (payload.get("user_uuid") or "").strip()
-    token = (payload.get("token") or "").strip()
-    if not user_uuid or not token:
-        raise HTTPException(400, "user_uuid and token required")
-
-    fields = {
-        "token": token,
-        "status": "OK",
-        "status_msg": None,
-        "last_check_at": datetime.utcnow().isoformat(timespec="seconds"),
-    }
-    if payload.get("email"):
-        fields["email"] = str(payload["email"]).strip().lower()
-    if isinstance(payload.get("user_id"), int):
-        fields["user_id"] = payload["user_id"]
-    if isinstance(payload.get("account_id"), int):
-        fields["account_id"] = payload["account_id"]
-    if payload.get("webid"):
-        fields["webid"] = str(payload["webid"])
-
-    acc_id = db.upsert_shakker_account(user_uuid, **fields)
-    log.info(
-        f"/sync/shakker-account upserted id={acc_id} uuid={user_uuid[:8]}…"
-        f" email={fields.get('email', '-')}"
-    )
-
-    # Notify the UI so any open Shakker account list refreshes instantly.
-    try:
-        from ..ws_hub import hub
-        await hub.broadcast(
-            "shakker_account_synced",
-            {"id": acc_id, "user_uuid": user_uuid},
-        )
-    except Exception:
-        pass
-
-    # Auto-share to the team: if this machine's tool user is a lead/admin, push
-    # the just-captured token to the Hub as the team's shared Shakker token, so
-    # members get it on their next login. The lead does nothing beyond logging
-    # into shakker.ai. Best-effort.
-    try:
-        from ..services import hub_client
-        await hub_client.maybe_push_shared_shakker_token(token)
-    except Exception:
-        pass
-
-    return {"ok": True, "id": acc_id}
 
 
 def _is_foreign_web_origin(request: Request) -> bool:

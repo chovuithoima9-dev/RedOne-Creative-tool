@@ -18,12 +18,11 @@ from .config import APP_NAME, APP_VERSION, OUTPUT_DIR, DATA_DIR, BASE_DIR, SERVE
 from .database import db
 from .ws_hub import hub
 from .routers import (
-    accounts, content, image as image_router, analyzer, long_video,
+    accounts, content, image as image_router, image_editor as image_editor_router,
+    project_media as project_media_router, analyzer, long_video,
     media_tools, settings as settings_router, files as files_router,
     tasks as tasks_router, system as system_router,
     sync as sync_router, auth as auth_router,
-    shakker_accounts as shakker_accounts_router,
-    shakker as shakker_router,
     storyboard as storyboard_router,
     hub as hub_router,
     features as features_router,
@@ -33,7 +32,7 @@ from .routers import (
     ps_genfill as ps_genfill_router,
     tracking as tracking_router,
 )
-from .queue_manager import queue as task_queue, shakker_queue
+from .queue_manager import queue as task_queue
 
 # ── Logging ──────────────────────────────────────────────────
 if sys.platform == "win32":
@@ -133,7 +132,6 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         log.warning(f"cleanup_pending_folder failed: {e}")
     task_queue.start()
-    shakker_queue.start()   # independent lane → runs concurrently with Flow
     recover_interrupted_tasks()
 
     # ── Firebase session-time heartbeat ──────────────────────────────
@@ -169,7 +167,6 @@ async def lifespan(app: FastAPI):
     if _heartbeat_task:
         _heartbeat_task.cancel()
     task_queue.stop()
-    shakker_queue.stop()
     log.info(f"=== {APP_NAME} shutting down ===")
 
 
@@ -255,10 +252,10 @@ async def auth_gate(request: Request, call_next):
     return RedirectResponse(url="/login.html", status_code=302)
 
 app.include_router(accounts.router)
-app.include_router(shakker_accounts_router.router)
-app.include_router(shakker_router.router)
 app.include_router(content.router)
 app.include_router(image_router.router)
+app.include_router(image_editor_router.router)
+app.include_router(project_media_router.router)
 app.include_router(analyzer.router)
 app.include_router(storyboard_router.router)
 app.include_router(long_video.router)

@@ -1,7 +1,7 @@
 // Trình dựng video (Part B) — full editor, faithful to the original layout
 // (header · left tab-strip + asset panels · center Fabric.js artboard · right
 // properties inspector · bottom multi-track timeline), re-skinned to our design
-// system. Media = the user's own library (Flow/Shakker + uploads); render = our
+// system. Media = the user's own library (Flow + uploads); render = our
 // FFmpeg backend through the normal task queue.
 import { el, clear, toast, icon, modal, confirm, setLoading, openMediaViewer, makeLazyVideoObserver } from '../ui.js';
 import { api } from '../api.js';

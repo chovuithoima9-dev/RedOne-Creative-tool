@@ -104,7 +104,6 @@ export function renderAdmin(root) {
     const addEmail = el('input', { class: 'hub-in', placeholder: 'email@redone.vn', style: { maxWidth: '220px' } });
     let addRole = 'member', addTeam = null;
     const addFlow = el('input', { class: 'hub-in adm-cr', type: 'number', placeholder: '0', title: 'Hạn mức Flow (−1 = ∞, để trống = 0)' });
-    const addShakker = el('input', { class: 'hub-in adm-cr', type: 'number', placeholder: '0', title: 'Hạn mức Shakker (−1 = ∞, để trống = 0)' });
     const addBtn = el('button', { class: 'btn btn-primary' }, icon('plus', 16), ' Thêm');
     addBtn.addEventListener('click', async () => {
       const email = addEmail.value.trim().toLowerCase();
@@ -112,10 +111,8 @@ export function renderAdmin(root) {
       try {
         await api.hub.upsertUser({ email, role: addRole, team_id: addTeam });
         const fl = addFlow.value.trim() === '' ? null : parseInt(addFlow.value, 10);
-        const sk = addShakker.value.trim() === '' ? null : parseInt(addShakker.value, 10);
         const q = { email };
         if (fl != null && !isNaN(fl)) q.flow_limit = fl;
-        if (sk != null && !isNaN(sk)) q.shakker_limit = sk;
         if (Object.keys(q).length > 1) await api.hub.setQuota(q);
         toast('Đã thêm ' + email, 'success');
         load();
@@ -126,11 +123,10 @@ export function renderAdmin(root) {
       el('div', { class: 'hub-fld' }, el('label', { class: 'field-label' }, 'Vai trò'), pickRole('member', v => addRole = v)),
       el('div', { class: 'hub-fld' }, el('label', { class: 'field-label' }, 'Nhóm'), pickTeam(teams, null, v => addTeam = v === '' ? null : parseInt(v, 10))),
       el('div', { class: 'hub-fld' }, el('label', { class: 'field-label' }, 'Flow'), addFlow),
-      el('div', { class: 'hub-fld' }, el('label', { class: 'field-label' }, 'Shakker'), addShakker),
       addBtn,
     ));
     usersCard.appendChild(el('div', { class: 'hub-muted', style: { margin: '2px 0 12px' } },
-      'Sửa hạn mức ngay trong ô Flow/Shakker rồi bấm ✓ để lưu. −1 = không giới hạn. ↺ = đưa số đã dùng về 0.'));
+      'Sửa hạn mức ngay trong ô Flow rồi bấm ✓ để lưu. −1 = không giới hạn. ↺ = đưa số đã dùng về 0.'));
 
     if (!users.length) { usersCard.appendChild(el('div', { class: 'empty' }, 'Chưa có người dùng.')); return; }
 
@@ -177,7 +173,7 @@ export function renderAdmin(root) {
         el('table', { class: 'hub-tbl adm-tbl' },
           el('thead', null, el('tr', null,
             el('th', null, 'Người dùng'), el('th', null, 'Vai trò'), el('th', null, 'Nhóm'),
-            el('th', null, 'Flow (dùng / hạn mức)'), el('th', null, 'Shakker (dùng / hạn mức)'),
+            el('th', null, 'Flow (dùng / hạn mức)'),
             el('th', { style: { textAlign: 'center' } }, 'Hoạt động'), el('th', null, ''))),
           el('tbody', null, ...members.map(u => userRow(u, leadEmail))),
         ),
@@ -197,23 +193,18 @@ export function renderAdmin(root) {
     activeCb.addEventListener('change', e => active = e.target.checked);
 
     const origFlow = u.flow_limit == null ? -1 : u.flow_limit;
-    const origShakker = u.shakker_limit == null ? -1 : u.shakker_limit;
     const flowIn = el('input', { class: 'hub-in adm-cr', type: 'number', value: String(origFlow), title: 'Hạn mức Flow (−1 = ∞)' });
-    const shakkerIn = el('input', { class: 'hub-in adm-cr', type: 'number', value: String(origShakker), title: 'Hạn mức Shakker (−1 = ∞)' });
     const flowCell = el('td', null, el('div', { class: 'adm-credit' },
       el('span', { class: 'adm-used', title: 'đã dùng' }, String(u.flow_used || 0)), el('span', { class: 'adm-slash' }, '/'), flowIn));
-    const shakkerCell = el('td', null, el('div', { class: 'adm-credit' },
-      el('span', { class: 'adm-used', title: 'đã dùng' }, String(u.shakker_used || 0)), el('span', { class: 'adm-slash' }, '/'), shakkerIn));
 
     const saveBtn = el('button', { class: 'btn btn-sm' }, icon('check', 14));
     saveBtn.title = 'Lưu (tên + vai trò + nhóm + hạn mức)';
     saveBtn.addEventListener('click', async () => {
       try {
         await api.hub.upsertUser({ email: u.email, name: nameIn.value, role, team_id: teamId, active });
-        const fl = parseInt(flowIn.value, 10), sk = parseInt(shakkerIn.value, 10);
+        const fl = parseInt(flowIn.value, 10);
         const q = {};
         if (!isNaN(fl) && fl !== origFlow) q.flow_limit = fl;
-        if (!isNaN(sk) && sk !== origShakker) q.shakker_limit = sk;
         if (Object.keys(q).length) { q.email = u.email; await api.hub.setQuota(q); }
         toast('Đã lưu ' + u.email, 'success');
         load();
@@ -244,7 +235,6 @@ export function renderAdmin(root) {
       el('td', null, roleSel),
       el('td', null, teamSel),
       flowCell,
-      shakkerCell,
       el('td', { style: { textAlign: 'center' } }, activeCb),
       el('td', null, el('div', { style: { display: 'flex', gap: '4px' } }, saveBtn, resetBtn, delBtn)),
     );

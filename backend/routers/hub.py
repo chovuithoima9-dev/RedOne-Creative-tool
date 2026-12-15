@@ -127,12 +127,10 @@ async def team_credentials_del(team_id: int):
 
 @router.get("/shared-balance")
 async def shared_balance():
-    """Last-known REAL balance of the shared account on THIS machine (the
-    lead's, which is logged into it): Flow credit (accounts table) + Shakker
-    usable power. Best-effort, read from the local DB — null when unknown."""
+    """Last-known REAL balance of the shared Flow account on THIS machine.
+    Best-effort, read from the local DB — null when unknown."""
     from ..database import db
     flow = None
-    shakker = None
     try:
         creds = [a.get("credit") for a in (db.get_accounts() or [])
                  if isinstance(a.get("credit"), (int, float))]
@@ -140,14 +138,7 @@ async def shared_balance():
             flow = max(creds)
     except Exception:
         pass
-    try:
-        powers = [s.get("usable_power") for s in (db.get_shakker_accounts() or [])
-                  if isinstance(s.get("usable_power"), (int, float))]
-        if powers:
-            shakker = max(powers)
-    except Exception:
-        pass
-    return {"flow_credits": flow, "shakker_power": shakker}
+    return {"flow_credits": flow}
 
 
 @router.get("/shared-account-status")
@@ -156,13 +147,12 @@ async def shared_account_status():
     Returns email + configured flags + live connection on THIS machine.
     NEVER returns the password (safe for members to see)."""
     email = ""
-    has_google = has_shakker = False
+    has_google = False
     try:
         creds = await hub_client.get_shared_credentials()
         if creds:
             email = creds.get("google_email") or ""
             has_google = bool(creds.get("has_google"))
-            has_shakker = bool(creds.get("has_shakker"))
     except Exception:
         pass
     flow_connected = False
@@ -172,20 +162,9 @@ async def shared_account_status():
         flow_connected = (st.get("tab_status") == "ready")
     except Exception:
         pass
-    shakker_connected = False
-    try:
-        from ..database import db
-        for s in (db.get_shakker_accounts() or []):
-            if s.get("token") and s.get("status") in ("OK", "PENDING", None):
-                shakker_connected = True
-                break
-    except Exception:
-        pass
     return {
         "enabled": hub_client.is_enabled(),
         "email": email,
         "has_google": has_google,
-        "has_shakker": has_shakker,
         "flow_connected": flow_connected,
-        "shakker_connected": shakker_connected,
     }

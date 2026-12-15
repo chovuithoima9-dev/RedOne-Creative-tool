@@ -410,6 +410,7 @@ class VertexFlowClient:
         aspect_ratio: str = "1:1",
         reference_images: Optional[list[str]] = None,
         seed: Optional[int] = None,
+        image_resolution: str = "1k",
     ) -> dict:
         """Generate via Gemini image-capable model.
 

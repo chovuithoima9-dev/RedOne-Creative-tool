@@ -21,8 +21,9 @@ router = APIRouter(prefix="/api/image", tags=["image"])
 
 class StartImageRequest(BaseModel):
     prompts: list[str]
-    model: str = "nano_banana_pro"     # nano_banana_pro | nano_banana_2 | imagen_4
+    model: str = "nano_banana_3"       # nano_banana_3 | nano_banana_2 | nano_banana_lite | nano_banana_pro
     aspect_ratio: str = "1:1"
+    image_resolution: str = "1k"       # "1k" | "2k" (native 2K supported on Nano Banana 3)
     count_per_prompt: int = 1
     concurrent: int = 1                 # số luồng song song
     reference_image_paths: Optional[list[str]] = None  # already uploaded
@@ -213,32 +214,80 @@ async def generate_image_item(client, task: dict, item: dict) -> bool:
                 except Exception as e:
                     log.warning(f"Upload ref image failed: {e}")
 
+        target_res = str(extra.get("image_resolution") or "2k").lower()
+        gen_res = "1k" if target_res == "1k" else "2k"
         result = await client.generate_image(
             prompt=item["prompt"],
             model_key=model,
             aspect_ratio=aspect,
             reference_images=ref_media_ids or ref_paths or None,
+            image_resolution=gen_res,
         )
 
         out_dir = get_save_dir("image", task_id, task.get("name"))
         out_path = out_dir / f"{project_item_stem(task, item_id)}.png"
-        ok = await client.download_image(
-            result["download_url"],
-            str(out_path),
-            raw_bytes=result.get("_raw_bytes"),
-        )
-        if not ok:
-            raise RuntimeError("Image download failed")
 
-        # Nano Banana trả ảnh 16:9 ở 1376×768 (lệch tỉ lệ). Crop 2 bên về đúng
-        # 1366×768. Chỉ áp dụng cho 16:9; các tỉ lệ khác giữ nguyên. Tái dùng
-        # cùng resize_image(mode="cover") mà tab "Resize Hàng Loạt" dùng.
+        # Auto-upscale when user selected 4K or 8K directly at generation time.
+        if target_res == "8k" and result.get("media_id"):
+            up8k = await client.upscale_image(result["media_id"], resolution="8k")
+            ok = await client.download_image(up8k["download_url"], str(out_path))
+            if not ok:
+                raise RuntimeError("Image 8K download failed")
+            result["media_id"] = up8k.get("media_id") or result["media_id"]
+            if up8k.get("workflow_id"):
+                result["workflow_id"] = up8k["workflow_id"]
+            result["width"] = up8k.get("width") or result.get("width")
+            result["height"] = up8k.get("height") or result.get("height")
+        elif target_res == "4k" and result.get("media_id"):
+            upscaled_ok = False
+            if hasattr(client, "_upscale_image_google"):
+                try:
+                    up4k = await client._upscale_image_google(result["media_id"], "4k")
+                    if up4k.get("download_url") and await client.download_image(up4k["download_url"], str(out_path)):
+                        result["media_id"] = up4k.get("media_id") or result["media_id"]
+                        if up4k.get("workflow_id"):
+                            result["workflow_id"] = up4k["workflow_id"]
+                        result["width"] = up4k.get("width") or result.get("width")
+                        result["height"] = up4k.get("height") or result.get("height")
+                        upscaled_ok = True
+                except Exception as up_err:
+                    log.warning(f"Google 4K upscale unavailable ({up_err}) — fallback to local GPU 4K")
+            if not upscaled_ok:
+                ok = await client.download_image(
+                    result["download_url"],
+                    str(out_path),
+                    raw_bytes=result.get("_raw_bytes"),
+                )
+                if not ok:
+                    raise RuntimeError("Image download failed")
+                up_local = await client.upscale_image(result["media_id"], resolution="4k", input_path=out_path)
+                if up_local.get("encoded_image"):
+                    await asyncio.to_thread(out_path.write_bytes, up_local["encoded_image"])
+                    result["width"] = up_local.get("width") or result.get("width")
+                    result["height"] = up_local.get("height") or result.get("height")
+        else:
+            ok = await client.download_image(
+                result["download_url"],
+                str(out_path),
+                raw_bytes=result.get("_raw_bytes"),
+            )
+            if not ok:
+                raise RuntimeError("Image download failed")
+
+        # Nano Banana 1K trả ảnh 16:9 ở 1376×768 (lệch nhẹ tỉ lệ) → crop 2 bên
+        # về đúng 1366×768. KHÔNG thu nhỏ ảnh 2K (2720×1530 đã chuẩn đúng 16:9).
         out_w, out_h = result.get("width"), result.get("height")
-        if aspect == "16:9":
+        if aspect == "16:9" and (not out_w or (out_w <= 1400 and (out_h or 0) <= 800)):
             try:
-                from ..services.image_utils import crop_cover_inplace
-                if crop_cover_inplace(out_path, width=1366, height=768):
-                    out_w, out_h = 1366, 768
+                from PIL import Image as _PilImg
+                with _PilImg.open(out_path) as _im:
+                    actual_w, actual_h = _im.size
+                if actual_w <= 1400 and actual_h <= 800:
+                    from ..services.image_utils import crop_cover_inplace
+                    if crop_cover_inplace(out_path, width=1366, height=768):
+                        out_w, out_h = 1366, 768
+                else:
+                    out_w, out_h = actual_w, actual_h
             except Exception as e:
                 log.warning(f"Crop 16:9 failed (giữ ảnh gốc): {e}")
 
@@ -247,8 +296,7 @@ async def generate_image_item(client, task: dict, item: dict) -> bool:
         # AFTER the 16:9 crop so the corner box maps to the final dimensions.
         # Best-effort: never fails the gen (keeps the original on any error).
         _wm_on = db.get_setting("auto_remove_image_watermark", True)
-        if (model in ("nano_banana_pro", "nano_banana_2", "nano_banana_lite")
-                and _wm_on):
+        if model.startswith("nano_banana") and _wm_on:
             from ..services.watermark_video import remove_gemini_watermark_inplace
             await remove_gemini_watermark_inplace(out_path)
         else:
@@ -258,8 +306,10 @@ async def generate_image_item(client, task: dict, item: dict) -> bool:
             log.info("Bỏ qua xóa WM ảnh (%s): model=%s setting=%s",
                      out_path.name, model, _wm_on)
 
-        # Persist media_id so the upscale endpoint can find it later.
+        # Persist media_id + workflow_id so upscale and direct image editor can find them later.
         extra["media_id"] = result.get("media_id")
+        if result.get("workflow_id"):
+            extra["workflow_id"] = result.get("workflow_id")
         db.update_item(
             item_id,
             status=ItemStatus.COMPLETED.value,
@@ -274,6 +324,7 @@ async def generate_image_item(client, task: dict, item: dict) -> bool:
             "width": out_w,
             "height": out_h,
             "media_id": result.get("media_id"),
+            "workflow_id": result.get("workflow_id"),
             "prompt": item.get("prompt", ""),
         })
         # ── Firebase tracking (best-effort) ──
@@ -465,9 +516,13 @@ async def start_image_task(body: StartImageRequest):
         user_email=hub_client.current_user_email(),
         flow_account_email=flow_acc,
     )
-    extra_global = {"reference_images": body.reference_image_paths} if body.reference_image_paths else None
+    raw_res = str(body.image_resolution or "2k").lower()
+    img_res = raw_res if raw_res in ("1k", "2k", "4k", "8k") else "2k"
+    extra_global: dict = {"image_resolution": img_res}
+    if body.reference_image_paths:
+        extra_global["reference_images"] = body.reference_image_paths
     for p in expanded:
-        db.add_task_item(task_id, p, extra=extra_global)
+        db.add_task_item(task_id, p, extra=extra_global or None)
 
     position = await queue.enqueue("image", task_id, _process_image_task, flow_account_email=flow_acc)
     return {
@@ -537,22 +592,29 @@ async def _do_upscale_one(client, item_id: int, media_id: str, resolution: str, 
         from ..services.watermark_video import remove_gemini_watermark_inplace
         await remove_gemini_watermark_inplace(out_path)
 
-    # Chuẩn hóa ra ĐÚNG kích thước 16:9 tiêu chuẩn: 2K=2560x1440, 4K=3840x2160.
-    # Xoay theo hướng ảnh (ngang→2560x1440/3840x2160, dọc→1440x2560/2160x3840).
-    # Cover-crop: scale phủ kín rồi cắt giữa phần dư → ĐÚNG kích thước, KHÔNG méo
-    # (ảnh Google ~16:9 chỉ bị cắt vài chục px). Ảnh vuông sẽ bị cắt về 16:9.
+    # Chuẩn hóa kích thước cho 2K (2560x1440) và 4K (3840x2160).
+    # Riêng 8K (Google Flow native LcEY2c, ~10880x6120): GIỮ NGUYÊN độ phân giải gốc!
     up_w, up_h = r.get("width"), r.get("height")
-    _long, _short = {"2k": (2560, 1440), "4k": (3840, 2160)}.get(resolution.lower(), (3840, 2160))
-    try:
-        from ..services.image_utils import crop_cover_inplace
-        from PIL import Image
-        with Image.open(out_path) as _im:
-            sw, sh = _im.size
-        tw, th = (_long, _short) if sw >= sh else (_short, _long)
-        crop_cover_inplace(out_path, width=tw, height=th)
-        up_w, up_h = tw, th
-    except Exception as e:
-        log.warning(f"Chuẩn hóa kích thước upscale thất bại: {e}")
+    res_low = resolution.lower()
+    if res_low in ("2k", "4k"):
+        _long, _short = {"2k": (2560, 1440), "4k": (3840, 2160)}[res_low]
+        try:
+            from ..services.image_utils import crop_cover_inplace
+            from PIL import Image
+            with Image.open(out_path) as _im:
+                sw, sh = _im.size
+            tw, th = (_long, _short) if sw >= sh else (_short, _long)
+            crop_cover_inplace(out_path, width=tw, height=th)
+            up_w, up_h = tw, th
+        except Exception as e:
+            log.warning(f"Chuẩn hóa kích thước upscale thất bại: {e}")
+    else:
+        try:
+            from PIL import Image
+            with Image.open(out_path) as _im:
+                up_w, up_h = _im.size
+        except Exception:
+            pass
 
     rel = out_path.relative_to(OUTPUT_DIR).as_posix()
     return {
@@ -726,8 +788,8 @@ async def upscale_existing(item_id: int, resolution: str = "4k"):
     # Upscale = bridge priority class 1: above normal gen (2), below regen (0).
     from ..services.browser_bridge import set_gen_priority, next_gen_seq
     set_gen_priority(1, next_gen_seq())
-    if resolution.lower() not in ("2k", "4k"):
-        raise HTTPException(400, "resolution phải là '2k' hoặc '4k'")
+    if resolution.lower() not in ("2k", "4k", "8k"):
+        raise HTTPException(400, "resolution phải là '2k', '4k' hoặc '8k'")
 
     task, item = _find_item(item_id)
     if not item or not task:
@@ -772,21 +834,21 @@ async def upscale_existing(item_id: int, resolution: str = "4k"):
 
 class UpscaleBatchRequest(BaseModel):
     item_ids: list[int]
-    resolution: str = "4k"   # "2k" | "4k"
+    resolution: str = "4k"   # "2k" | "4k" | "8k"
 
 
 @router.post("/upscale-batch")
 async def upscale_batch(body: UpscaleBatchRequest):
     """Upscale multiple images — runs as a QUEUED TASK (mode='flow_upscale') so
-    it can be Paused / Resumed / Cancelled from "Quản lý task", exactly like
-    Shakker upscale. Returns a task_id immediately; per-image results stream
-    back over the same upscale_* WS events (the gallery updates the ORIGINAL
-    cards), and the task shows in the queue with pause/cancel/resume buttons.
+    it can be Paused / Resumed / Cancelled from "Quản lý task". Returns a
+    task_id immediately; per-image results stream back over the same upscale_*
+    WS events (the gallery updates the ORIGINAL cards), and the task shows in
+    the queue with pause/cancel/resume buttons.
 
     Sequential (concurrent=1) because Google's reCAPTCHA gets stricter on bursts.
     """
-    if body.resolution.lower() not in ("2k", "4k"):
-        raise HTTPException(400, "resolution phải là '2k' hoặc '4k'")
+    if body.resolution.lower() not in ("2k", "4k", "8k"):
+        raise HTTPException(400, "resolution phải là '2k', '4k' hoặc '8k'")
     if not body.item_ids:
         raise HTTPException(400, "item_ids rỗng")
 

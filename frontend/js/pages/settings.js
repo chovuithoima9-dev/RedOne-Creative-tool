@@ -54,10 +54,9 @@ export function renderSettings(root) {
     el('div', { class: 'field-group' },
       el('label', { class: 'field-label' }, 'Chất lượng mặc định'),
       el('select', { class: 'select', id: 'st-quality' },
-        el('option', { value: 'lite_lp' }, 'Veo 3.1 Lite · Miễn phí (chậm)'),
-        el('option', { value: 'lite' },    'Veo 3.1 Lite · 5 credit'),
-        el('option', { value: 'fast' },    'Veo 3.1 Fast · 10 credit'),
-        el('option', { value: 'quality' }, 'Veo 3.1 Quality · 100 credit'),
+        el('option', { value: 'lite_lp' },    'Veo 3.1 - Lite [Lower Priority] · 0 credit (Ultra)'),
+        el('option', { value: 'lite' },       'Veo 3.1 - Lite · 5 credit (Ultra) / 10 credit (Pro·Free)'),
+        el('option', { value: 'omni_flash' }, 'Omni 1.2 Flash · 12–60 credit (4–15s)'),
       ),
     ),
     el('div', { class: 'field-group' },
@@ -145,7 +144,9 @@ export function renderSettings(root) {
       if (gta) gta.value = gkeys.join('\n');
       root.querySelector('#st-folder').value = r.app.output_dir || '';
       root.querySelector('#st-aspect').value = s.default_aspect || '16:9';
-      root.querySelector('#st-quality').value = s.default_quality || 'lite_lp';
+      const qSel = root.querySelector('#st-quality');
+      const savedQ = s.default_quality || 'lite_lp';
+      qSel.value = ['lite_lp', 'lite', 'omni_flash'].includes(savedQ) ? savedQ : 'lite_lp';
       const autosave = s.auto_save_outputs === undefined ? true : !!s.auto_save_outputs;
       root.querySelector('#st-autosave').checked = autosave;
       // Live extension status — poll once on load

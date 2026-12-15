@@ -18,8 +18,6 @@
     "https://aisandbox-pa.googleapis.com/*",
     "*://*.google.com/*",
     "*://*.youtube.com/*",
-    "https://www.shakker.ai/*",
-    "https://shakker.ai/*",
     "http://localhost/*",
     "http://127.0.0.1/*"
   ],
@@ -42,16 +40,6 @@
       ],
       "js": [
         "content.js"
-      ],
-      "run_at": "document_idle"
-    },
-    {
-      "matches": [
-        "https://www.shakker.ai/*",
-        "https://shakker.ai/*"
-      ],
-      "js": [
-        "content_shakker.js"
       ],
       "run_at": "document_idle"
     },

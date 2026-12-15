@@ -105,4 +105,8 @@ scratch/
 BANGIAO.md
 bangiao.md
 
+# Local git worktrees (isolated branches)
+.worktrees/
+
+
 
