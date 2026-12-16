@@ -5,18 +5,19 @@ import { api } from '../api.js';
 import { tasksStore } from '../tasks_store.js';
 import { makeSelectionToolbar, attachCardCheckbox, makeRetryFailedButton, makePromptEditButton, makeItemRetryButton } from '../gallery_actions.js';
 import { openImageEditorModal, pickAndOpenLocalImageEditor } from '../image_editor_modal.js';
+import { renderRefRoleStrip, refCapForModel, countMergedRefs, toApiRefItems } from '../ref_roles_ui.js';
 
 // ── Per-form state that survives navigation (singleton, module-level) ──
 const form = {
   prompts: [''],
+  promptRefs: [[]],       // per-prompt refs: Array<Array<{ path, url, name, role }>>
   model: 'nano_banana_3',
   imageResolution: '2k',
   aspect: '1:1',
   countPerPrompt: 1,
   concurrent: 1,
   taskName: '',
-  refImagePaths: [],
-  refImagePreviews: [],   // [{ name, url }]  — preserved across re-renders
+  globalRefs: [],         // global refs: Array<{ path, url, name, role }>
 };
 
 // Last task the user was actually viewing on this page (survives SPA
@@ -197,24 +198,28 @@ export function renderImage(root) {
           'Xóa logo ✦ Gemini ở góc ảnh ngay khi tạo xong (Nano Banana). Mặc định bật.'),
       ),
       el('div', { class: 'field-group' },
-        el('label', { class: 'field-label' }, 'Ảnh tham chiếu (nhân vật / phong cách)'),
-        el('div', { class: 'dropzone', id: 'img-dropzone' },
-          el('div', { class: 'dropzone-icon' }, icon('image', 22)),
-          el('div', null, 'Kéo thả nhiều ảnh hoặc click'),
-          el('div', { class: 'field-help', id: 'img-ref-help' }, 'Tùy chọn — model sẽ tham chiếu phong cách / nhân vật. Tối đa 14 ảnh (Nano Banana 3).'),
-          el('input', { type: 'file', accept: 'image/*', multiple: 'true', id: 'img-ref-file', style: { display: 'none' } }),
-        ),
-        // Header strip: count + clear-all button. Visible only when ref
-        // list is non-empty (handled in refreshRefHeader()).
         el('div', {
-          id: 'img-ref-header',
-          style: {
-            display: 'none',
-            justifyContent: 'space-between', alignItems: 'center',
-            marginTop: '8px', padding: '0 2px',
-          },
-        }),
-        el('div', { id: 'img-ref-list', style: { marginTop: '6px', display: 'flex', flexWrap: 'wrap', gap: '6px' } }),
+          style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' },
+        },
+          el('label', { class: 'field-label', id: 'img-ref-label', style: { margin: 0 } }, 'Ảnh tham chiếu chung (0/14)'),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-sm btn-ghost hidden',
+            id: 'img-ref-clear-all',
+            style: { color: 'var(--red)', padding: '2px 6px' },
+          }, icon('trash', 12), 'Xóa tất cả'),
+        ),
+        el('div', { id: 'img-global-refs-strip' }),
+        el('div', { class: 'field-help', id: 'img-ref-help', style: { marginTop: '6px' } },
+          'Áp dụng chung cho mọi prompt (tự gộp thêm ảnh riêng ở từng dòng). Bấm thanh màu dưới ảnh để gán vai trò.'),
+        el('div', { class: 'fc-role-legend' },
+          el('span', { class: 'fc-role-pill role-subject' }, 'Subject'),
+          el('span', null, 'Chủ thể'),
+          el('span', { class: 'fc-role-pill role-scene' }, 'Scene'),
+          el('span', null, 'Bối cảnh'),
+          el('span', { class: 'fc-role-pill role-style' }, 'Style'),
+          el('span', null, 'Phong cách'),
+        ),
       ),
       el('div', { style: { display: 'flex', gap: '8px', marginTop: '20px' } },
         el('button', { class: 'btn btn-primary', style: { flex: 1 }, id: 'img-start' },
@@ -237,16 +242,15 @@ export function renderImage(root) {
   resSel.value = ['1k', '2k', '4k', '8k'].includes(form.imageResolution) ? form.imageResolution : '2k';
   const syncModelUI = () => {
     form.model = modelSel.value;
-    const isNb3 = form.model === 'nano_banana_3';
+    const cap = refCapForModel(form.model);
     if (refHelp) {
-      refHelp.textContent = isNb3
-        ? 'Tùy chọn — model sẽ tham chiếu phong cách / nhân vật. Tối đa 14 ảnh (Nano Banana 3).'
-        : 'Tùy chọn — model sẽ tham chiếu phong cách / nhân vật. Tối đa 10 ảnh.';
+      refHelp.textContent = `Áp dụng chung cho mọi prompt (tự gộp ảnh riêng ở từng dòng, tối đa ${cap} ảnh). Bấm thanh màu dưới ảnh để gán Subject / Scene / Style.`;
     }
+    if (typeof refreshGlobalRefs === 'function') refreshGlobalRefs();
+    if (typeof refreshList === 'function') refreshList();
   };
   modelSel.addEventListener('change', syncModelUI);
   resSel.addEventListener('change', () => { form.imageResolution = resSel.value; });
-  syncModelUI();
   left.querySelector('#img-aspect').value = form.aspect;
   left.querySelector('#img-concurrent').value = form.concurrent;
   const nameInput = left.querySelector('#img-taskname');
@@ -401,43 +405,125 @@ export function renderImage(root) {
     toast('Đã xóa danh sách (file vẫn còn trên ổ đĩa)', 'info');
   }
 
+  // ── Global + per-prompt reference helpers ─────────────
+  const getRefMax = () => refCapForModel(form.model);
+
+  function ensurePromptRefsAligned() {
+    if (!Array.isArray(form.promptRefs)) form.promptRefs = [];
+    while (form.promptRefs.length < form.prompts.length) form.promptRefs.push([]);
+    if (form.promptRefs.length > form.prompts.length) form.promptRefs.length = form.prompts.length;
+    for (let i = 0; i < form.promptRefs.length; i++) {
+      if (!Array.isArray(form.promptRefs[i])) form.promptRefs[i] = [];
+    }
+  }
+
+  function refreshGlobalRefs() {
+    const stripHost = root.querySelector('#img-global-refs-strip');
+    const lbl = root.querySelector('#img-ref-label');
+    const clrBtn = root.querySelector('#img-ref-clear-all');
+    if (!stripHost) return;
+    const cap = getRefMax();
+    if (lbl) lbl.textContent = `Ảnh tham chiếu chung (${form.globalRefs.length}/${cap})`;
+    if (clrBtn) clrBtn.classList.toggle('hidden', form.globalRefs.length === 0);
+    clear(stripHost);
+    stripHost.appendChild(renderRefRoleStrip({
+      refs: form.globalRefs,
+      maxCount: cap,
+      emptyLabel: 'Thêm',
+      ctaLabel: 'Thêm vào Ảnh tham chiếu chung',
+      onChange: () => {
+        refreshGlobalRefs();
+        refreshList();
+      },
+    }));
+  }
+
+  const clearGlobalRefBtn = root.querySelector('#img-ref-clear-all');
+  if (clearGlobalRefBtn) {
+    clearGlobalRefBtn.addEventListener('click', async () => {
+      const count = form.globalRefs.length;
+      if (!count) return;
+      const { confirm } = await import('../ui.js');
+      if (!await confirm(
+        `Xóa tất cả ${count} ảnh tham chiếu chung?\n\nPrompts và ảnh riêng từng dòng vẫn giữ nguyên.`,
+        'Xác nhận xóa ảnh',
+      )) return;
+      form.globalRefs = [];
+      refreshGlobalRefs();
+      refreshList();
+      toast(`Đã xóa ${count} ảnh tham chiếu chung`, 'info');
+    });
+  }
+
   // ── Prompts list rendering ────────────────────────────
   const list = root.querySelector('#img-list');
   const countLabel = root.querySelector('#img-count-label');
   function refreshList() {
-    // Preserve column scroll — see content.js refreshList for the rationale
-    // (clear() collapses height → scrollTop clamps to 0 → page jumps to top).
+    ensurePromptRefsAligned();
     const _scroller = list.closest('.gen-config, .gen-results');
     const _scrollTop = _scroller ? _scroller.scrollTop : 0;
     clear(list);
+    const cap = getRefMax();
     form.prompts.forEach((p, i) => {
-      const row = el('div', { class: 'prompt-row' },
+      const rowRefs = form.promptRefs[i];
+      const mergedTotal = countMergedRefs(form.globalRefs, rowRefs, cap);
+
+      const topRow = el('div', { style: { display: 'flex', alignItems: 'flex-start', gap: '10px', width: '100%' } },
         el('div', { class: 'row-number' }, String(i + 1)),
         el('textarea', {
           class: 'textarea',
           rows: 2,
-          placeholder: 'Mô tả ảnh muốn tạo... (English work best)',
+          placeholder: 'Mô tả ảnh muốn tạo... (English works best)',
           oninput: (e) => { form.prompts[i] = e.target.value; },
           style: { flex: 1, minHeight: '44px' },
         }, p),
         el('div', { class: 'row-actions' },
           form.prompts.length > 1
             ? el('button', { class: 'btn btn-icon btn-ghost', title: 'Xóa', onclick: () => {
-                form.prompts.splice(i, 1); refreshList();
+                form.prompts.splice(i, 1);
+                form.promptRefs.splice(i, 1);
+                refreshList();
               } }, icon('trash', 14))
             : null,
         ),
       );
-      row.querySelector('textarea').value = p;
+      topRow.querySelector('textarea').value = p;
+
+      const refsBlock = el('div', { class: 'fc-row-refs-wrap', style: { width: '100%' } },
+        el('div', { class: 'fc-row-refs-meta' },
+          el('span', null, `Ảnh tham chiếu riêng dòng #${i + 1} (Subject / Scene / Style)`),
+          el('span', { class: 'fc-row-refs-total' },
+            mergedTotal > 0
+              ? `Tổng gửi AI: ${mergedTotal}/${cap} ảnh (${form.globalRefs.length} chung + ${rowRefs.length} riêng)`
+              : `Chưa gắn ảnh (0/${cap})`),
+        ),
+        renderRefRoleStrip({
+          refs: rowRefs,
+          maxCount: cap,
+          compact: true,
+          emptyLabel: 'Ảnh',
+          ctaLabel: `Thêm vào Prompt #${i + 1}`,
+          onChange: () => refreshList(),
+        }),
+      );
+
+      const row = el('div', {
+        class: 'prompt-row',
+        style: { flexDirection: 'column', gap: '4px' },
+      }, topRow, refsBlock);
       list.appendChild(row);
     });
-    countLabel.textContent = `${form.prompts.length} prompt${form.prompts.length > 1 ? 's' : ''}`;
+    const rowsWithRefs = form.promptRefs.filter(arr => arr && arr.length > 0).length;
+    const baseTxt = `${form.prompts.length} prompt${form.prompts.length > 1 ? 's' : ''}`;
+    countLabel.textContent = rowsWithRefs > 0 ? `${baseTxt} · ${rowsWithRefs} dòng có ảnh riêng` : baseTxt;
     if (_scroller) _scroller.scrollTop = _scrollTop;
   }
-  refreshList();
+  syncModelUI();
 
   root.querySelector('#img-add').addEventListener('click', () => {
-    form.prompts.push(''); refreshList();
+    form.prompts.push('');
+    form.promptRefs.push([]);
+    refreshList();
   });
   root.querySelector('#img-import').addEventListener('click', () => {
     const fi = document.createElement('input');
@@ -448,6 +534,7 @@ export function renderImage(root) {
       const lines = text.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
       if (lines.length === 0) return toast('File rỗng', 'warning');
       form.prompts = lines;
+      form.promptRefs = lines.map(() => []);
       refreshList();
       toast(`Đã import ${lines.length} prompts`, 'success');
     };
@@ -460,152 +547,34 @@ export function renderImage(root) {
     const blocks = splitBulkPrompts(root.querySelector('#img-bulk-prompt').value);
     if (blocks.length === 0) return toast('Nhập prompt trước', 'warning');
     form.prompts = blocks.slice();
+    ensurePromptRefsAligned();
     refreshList();
     toast(`Đã thay thế danh sách bằng ${blocks.length} prompt${blocks.length > 1 ? 's' : ''}`, 'success');
   });
 
-  // Clear all prompts (keep reference images)
+  // Clear all prompts (keep global reference images)
   root.querySelector('#img-clear-prompts').addEventListener('click', async () => {
     const { confirm } = await import('../ui.js');
     if (!await confirm('Xóa tất cả prompts hiện có?', 'Xác nhận')) return;
     form.prompts = [''];
+    form.promptRefs = [[]];
     refreshList();
-    toast('Đã xóa toàn bộ prompts (ảnh tham chiếu vẫn còn)', 'info');
+    toast('Đã xóa toàn bộ prompts (ảnh tham chiếu chung vẫn còn)', 'info');
   });
 
   // Initial help text
   refreshImgBulkHelp();
-
-  // ── Reference images ──────────────────────────────────
-  const refDz = root.querySelector('#img-dropzone');
-  const refFi = root.querySelector('#img-ref-file');
-  const refListEl = root.querySelector('#img-ref-list');
-  refDz.addEventListener('click', () => refFi.click());
-  ['dragover', 'dragleave', 'drop'].forEach(ev => {
-    refDz.addEventListener(ev, e => {
-      e.preventDefault();
-      refDz.classList.toggle('dragover', ev === 'dragover');
-      if (ev === 'drop' && e.dataTransfer.files.length) {
-        refFi.files = e.dataTransfer.files;
-        handleRefFiles();
-      }
-    });
-  });
-  refFi.addEventListener('change', handleRefFiles);
-
-  function appendRefThumb(thumb) {
-    const node = el('div', { style: { position: 'relative' } },
-      el('img', { src: thumb.url, style: {
-        width: '64px', height: '64px', objectFit: 'cover',
-        borderRadius: '8px', border: '1px solid var(--border)',
-      } }),
-      el('button', { class: 'btn btn-icon btn-ghost', style: {
-        position: 'absolute', top: '-6px', right: '-6px',
-        background: 'var(--red)', color: 'white', width: '20px', height: '20px',
-        padding: 0, borderRadius: '50%',
-      }, onclick: () => {
-        const idx = form.refImagePaths.indexOf(thumb.path);
-        if (idx >= 0) {
-          form.refImagePaths.splice(idx, 1);
-          form.refImagePreviews.splice(idx, 1);
-        }
-        node.remove();
-        refreshRefHeader();
-      } }, icon('x', 12)),
-    );
-    refListEl.appendChild(node);
-    refreshRefHeader();
-  }
-
-  // Show/hide the "N ảnh — Xóa tất cả" header depending on whether the
-  // list is empty. Rebuilt on each call so the count stays accurate.
-  function refreshRefHeader() {
-    const header = root.querySelector('#img-ref-header');
-    if (!header) return;
-    const count = form.refImagePreviews.length;
-    if (count === 0) {
-      header.style.display = 'none';
-      header.innerHTML = '';
-      return;
-    }
-    header.style.display = 'flex';
-    clear(header);
-    header.appendChild(el('span', { class: 'field-help', style: { fontWeight: 600, color: 'var(--text)' } },
-      `${count} ảnh đã upload`));
-    header.appendChild(el('button', {
-      class: 'btn btn-sm btn-ghost',
-      style: { color: 'var(--accent-red, #ef4444)' },
-      title: 'Xóa tất cả ảnh tham chiếu',
-      onclick: async () => {
-        const { confirm } = await import('../ui.js');
-        if (!await confirm(
-          `Xóa tất cả ${count} ảnh tham chiếu?\n\nPrompts giữ nguyên — chỉ ảnh bị xóa.`,
-          'Xác nhận xóa ảnh',
-        )) return;
-        form.refImagePaths = [];
-        form.refImagePreviews = [];
-        clear(refListEl);
-        refreshRefHeader();
-        toast(`Đã xóa ${count} ảnh`, 'info');
-      },
-    }, icon('trash', 12), 'Xóa tất cả'));
-  }
-
-  // Restore previously uploaded ref thumbs
-  form.refImagePreviews.forEach(appendRefThumb);
-  refreshRefHeader();
-
-  // Google Flow caps reference images at 14 for Nano Banana 3 (10 for older models).
-  const getRefMax = () => (form.model === 'nano_banana_3' ? 14 : 10);
-
-  async function handleRefFiles() {
-    const refMax = getRefMax();
-    const incoming = Array.from(refFi.files);
-    const room = Math.max(0, refMax - form.refImagePreviews.length);
-
-    if (room === 0) {
-      toast(`Đã đủ ${refMax} ảnh tham chiếu — xóa bớt trước khi thêm`, 'warning', 6000);
-      refFi.value = '';
-      return;
-    }
-
-    let accepted = incoming;
-    let dropped = 0;
-    if (incoming.length > room) {
-      accepted = incoming.slice(0, room);
-      dropped = incoming.length - room;
-    }
-
-    for (const file of accepted) {
-      try {
-        const r = await api.content.uploadImage(file);
-        const url = await makeThumbnail(file);
-        const thumb = { path: r.path, url, name: file.name };
-        form.refImagePaths.push(r.path);
-        form.refImagePreviews.push(thumb);
-        appendRefThumb(thumb);
-      } catch (e) {
-        toast(`Upload lỗi: ${e.message}`, 'error');
-      }
-    }
-
-    if (dropped > 0) {
-      toast(
-        `Chỉ nhận tối đa ${refMax} ảnh — đã bỏ ${dropped} ảnh thừa`,
-        'warning',
-        6000,
-      );
-    }
-    refFi.value = '';
-  }
 
   // ── Start / cancel ────────────────────────────────────
   const startBtn = root.querySelector('#img-start');
   const cancelBtn = root.querySelector('#img-cancel');
 
   startBtn.addEventListener('click', async () => {
-    const prompts = form.prompts.map(p => (p || '').trim()).filter(Boolean);
-    if (prompts.length === 0) return toast('Cần ít nhất 1 prompt', 'warning');
+    ensurePromptRefsAligned();
+    const validRows = form.prompts
+      .map((p, i) => ({ prompt: (p || '').trim(), refs: form.promptRefs[i] || [] }))
+      .filter(x => x.prompt);
+    if (validRows.length === 0) return toast('Cần ít nhất 1 prompt', 'warning');
     if (!(await ensureFlowAccountOrWarn())) return;
     form.model = root.querySelector('#img-model').value;
     form.imageResolution = root.querySelector('#img-resolution')?.value || '2k';
@@ -613,11 +582,16 @@ export function renderImage(root) {
     form.countPerPrompt = parseInt(root.querySelector('#img-count').value || '1', 10);
     form.concurrent = parseInt(root.querySelector('#img-concurrent').value || '1', 10);
 
+    const prompts = validRows.map(x => x.prompt);
     // Expand prompts × count_per_prompt (matches backend)
     const expanded = [];
     for (const p of prompts) {
       for (let k = 0; k < form.countPerPrompt; k++) expanded.push(p);
     }
+
+    const globalRefItems = toApiRefItems(form.globalRefs);
+    const perPromptRefItems = validRows.map(x => toApiRefItems(x.refs));
+    const hasPerPromptRefs = perPromptRefItems.some(arr => arr.length > 0);
 
     let taskName = (form.taskName || '').trim();
     if (!taskName) { taskName = defaultTaskName(); nameInput.value = taskName; }
@@ -631,13 +605,16 @@ export function renderImage(root) {
         image_resolution: form.imageResolution || '2k',
         count_per_prompt: form.countPerPrompt,
         concurrent: form.concurrent,
-        reference_image_paths: form.refImagePaths.length ? form.refImagePaths : null,
+        reference_image_paths: globalRefItems.length ? globalRefItems.map(r => r.path) : null,
+        reference_items: globalRefItems.length ? globalRefItems : null,
+        per_prompt_reference_items: hasPerPromptRefs ? perPromptRefItems : null,
         task_name: taskName,
         flow_account_email: targetFlowEmail,
       });
       // Register the task in the global store so it survives navigation
       tasksStore.register(res.task_id, 'image', {
         items: expanded,
+        itemIds: res.item_ids || null,
         aspect: form.aspect,
         model: form.model,
         name: taskName,
@@ -1013,6 +990,7 @@ export function renderImage(root) {
       const arr = JSON.parse(inject);
       if (Array.isArray(arr) && arr.length) {
         form.prompts = arr.filter(Boolean);
+        form.promptRefs = form.prompts.map(() => []);
         refreshList();
         toast(`Đã import ${arr.length} prompt`, 'success');
       }

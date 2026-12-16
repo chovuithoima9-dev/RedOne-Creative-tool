@@ -18,12 +18,18 @@ const CATEGORIES = [
  * @param {Object} opts
  * @param {boolean} [opts.multiple=true]           - allow selecting multiple images
  * @param {string|null} [opts.flowAccountEmail]    - active Google Flow account email
- * @param {Function} [opts.onPick]                 - receives Array<{ path, url, name, prompt }>
- * @param {Function} [opts.onUploadFiles]          - optional handler when user clicks "Tải ảnh từ máy"
+ * @param {string|null} [opts.ctaLabel]            - custom confirm button label (e.g. "Đặt làm Ảnh Cuối")
+ * @param {boolean} [opts.showRoleSelect=false]    - show Subject/Scene/Style/Auto default role picker
+ * @param {string} [opts.defaultRole='auto']       - initial default role when showRoleSelect is true
+ * @param {Function} [opts.onPick]                 - receives (Array<{ path, url, name, prompt, role }>, selectedRole)
+ * @param {Function} [opts.onUploadFiles]          - receives (files, selectedRole) when user clicks "Tải ảnh từ máy"
  */
 export function openProjectMediaPicker({
   multiple = true,
   flowAccountEmail = null,
+  ctaLabel = null,
+  showRoleSelect = false,
+  defaultRole = 'auto',
   onPick = () => {},
   onUploadFiles = null,
 } = {}) {
@@ -48,6 +54,7 @@ export function openProjectMediaPicker({
     checkedIds: new Set(),
     busy: false,
     closed: false,
+    selectedRole: defaultRole || 'auto',
   };
 
   // ── DOM skeleton ──────────────────────────────────────────
@@ -76,11 +83,28 @@ export function openProjectMediaPicker({
   );
 
   const navList = el('div', { class: 'pmp-nav-list' });
+  let roleBox = null;
+  if (showRoleSelect) {
+    const roleSel = el('select', {
+      class: 'pmp-select pmp-role-sel',
+      onchange: (e) => { state.selectedRole = e.target.value; },
+    },
+      el('option', { value: 'auto' }, 'Tự do (mặc định)'),
+      el('option', { value: 'subject' }, 'Subject (Chủ thể)'),
+      el('option', { value: 'scene' }, 'Scene (Bối cảnh)'),
+      el('option', { value: 'style' }, 'Style (Phong cách)'),
+    );
+    roleSel.value = state.selectedRole;
+    roleBox = el('div', { class: 'pmp-role-box' },
+      el('label', { class: 'pmp-role-label' }, 'Vai trò khi thêm'),
+      roleSel,
+    );
+  }
   const uploadBtn = el('button', {
     type: 'button',
     class: 'pmp-upload-btn',
   }, icon('upload', 15), 'Tải ảnh từ máy');
-  const leftCol = el('div', { class: 'pmp-left' }, navList, uploadBtn);
+  const leftCol = el('div', { class: 'pmp-left' }, navList, roleBox, uploadBtn);
 
   const listCol = el('div', { class: 'pmp-list' });
   const previewCol = el('div', { class: 'pmp-preview' });
@@ -216,6 +240,7 @@ export function openProjectMediaPicker({
             url: r.url,
             name: r.name || it.name,
             prompt: r.prompt || it.prompt || '',
+            role: state.selectedRole,
           });
         } else {
           resolved.push({
@@ -223,12 +248,13 @@ export function openProjectMediaPicker({
             url: it.url,
             name: it.name,
             prompt: it.prompt || '',
+            role: state.selectedRole,
           });
         }
       }
       if (!state.closed) {
         closeModal();
-        onPick(resolved);
+        onPick(resolved, state.selectedRole);
       }
     } catch (e) {
       toast(`Tải ảnh từ project lỗi: ${e.message}`, 'error');
@@ -371,7 +397,7 @@ export function openProjectMediaPicker({
       ? 'Đang nạp ảnh vào Tạo Video…'
       : selCount > 1
         ? `Thêm ${selCount} ảnh vào Tạo Video`
-        : 'Thêm vào Tạo Video';
+        : (ctaLabel || 'Thêm vào Tạo Video');
 
     previewCol.append(
       el('div', { class: 'pmp-preview-stage' },
@@ -428,8 +454,9 @@ export function openProjectMediaPicker({
     fi.onchange = () => {
       if (!fi.files || !fi.files.length) return;
       const files = Array.from(fi.files);
+      const role = state.selectedRole;
       closeModal();
-      if (typeof onUploadFiles === 'function') onUploadFiles(files);
+      if (typeof onUploadFiles === 'function') onUploadFiles(files, role);
     };
     fi.click();
   });

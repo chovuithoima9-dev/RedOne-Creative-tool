@@ -8,6 +8,7 @@ import { api } from '../api.js';
 import { tasksStore } from '../tasks_store.js';
 import { makeSelectionToolbar, attachCardCheckbox, makeRetryFailedButton, makePromptEditButton, makeItemRetryButton } from '../gallery_actions.js';
 import { openImageEditorModal } from '../image_editor_modal.js';
+import { renderRefRoleStrip, refCapForModel, countMergedRefs, toApiRefItems } from '../ref_roles_ui.js';
 
 const IMAGE_MODELS = [
   { key: 'nano_banana_3',    label: 'Nano Banana 3 (mới)' },
@@ -18,10 +19,11 @@ const IMAGE_MODELS = [
 const ASPECTS = ['1:1', '16:9', '9:16', '4:3', '3:4'];
 const DRAFT_IDEA_KEY = 'redone_storyboard_draft_idea';
 
-// Module-level state survives SPA navigation (ref File objects too; cleared on F5).
+// Module-level state survives SPA navigation (cleared on F5).
 const form = {
   idea: '', count: 4, model: 'nano_banana_3', imageResolution: '2k', aspect: '16:9', concurrent: 4,
-  refs: [],   // [{ file, previewUrl, name }]
+  refs: [],         // global refs: [{ path, url, name, role }]
+  draftScenes: [],  // 2-step scenes: [{ prompt, refs: [{ path, url, name, role }] }]
 };
 let _taskId = null;
 let _unsub = null;
@@ -98,41 +100,34 @@ export function renderStoryboard(root) {
   root.appendChild(layout);
 
   // ── LEFT: config ──
-  const refCountLabel = el('span', null, `Ảnh tham chiếu (${form.refs.length}/10)`);
-  const refGrid = el('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px' } });
-
-  function pickRefs() {
-    const inp = document.createElement('input');
-    inp.type = 'file'; inp.accept = 'image/*'; inp.multiple = true;
-    inp.onchange = async () => {
-      for (const f of inp.files) {
-        if (form.refs.length >= 10) break;
-        form.refs.push({ file: f, previewUrl: await makeThumbnail(f), name: f.name });
-      }
+  const refCountLabel = el('span', null, `Ảnh tham chiếu chung (${form.refs.length}/${refCapForModel(form.model)})`);
+  const refClearBtn = el('button', {
+    type: 'button',
+    class: 'btn btn-sm btn-ghost hidden',
+    style: { color: 'var(--red)', padding: '2px 6px' },
+    onclick: () => {
+      form.refs = [];
       renderRefs();
-    };
-    inp.click();
-  }
+      renderDraftScenes();
+    },
+  }, icon('trash', 12), 'Xóa hết');
+  const refStripHost = el('div');
 
   function renderRefs() {
-    clear(refGrid);
-    refCountLabel.textContent = `Ảnh tham chiếu (${form.refs.length}/10)`;
-    form.refs.forEach((r, i) => {
-      refGrid.appendChild(el('div', { style: { position: 'relative', aspectRatio: '1/1', borderRadius: '8px', overflow: 'hidden', border: '1px solid var(--border)' } },
-        el('img', { src: r.previewUrl, style: { width: '100%', height: '100%', objectFit: 'cover' } }),
-        el('div', {
-          title: 'Bỏ ảnh',
-          style: { position: 'absolute', top: '3px', right: '3px', width: '20px', height: '20px', borderRadius: '50%', background: 'rgba(0,0,0,0.6)', color: '#fff', display: 'grid', placeItems: 'center', fontSize: '14px', lineHeight: 1, cursor: 'pointer' },
-          onclick: () => { form.refs.splice(i, 1); renderRefs(); },
-        }, '×'),
-      ));
-    });
-    if (form.refs.length < 10) {
-      refGrid.appendChild(el('div', {
-        onclick: pickRefs,
-        style: { aspectRatio: '1/1', border: '1px dashed var(--border-strong)', borderRadius: '8px', display: 'grid', placeItems: 'center', cursor: 'pointer', color: 'var(--text-faint)' },
-      }, icon('plus', 20)));
-    }
+    const cap = refCapForModel(form.model);
+    clear(refStripHost);
+    refCountLabel.textContent = `Ảnh tham chiếu chung (${form.refs.length}/${cap})`;
+    refClearBtn.classList.toggle('hidden', form.refs.length === 0);
+    refStripHost.appendChild(renderRefRoleStrip({
+      refs: form.refs,
+      maxCount: cap,
+      emptyLabel: 'Thêm',
+      ctaLabel: 'Thêm vào Ảnh tham chiếu Storyboard',
+      onChange: () => {
+        renderRefs();
+        renderDraftScenes();
+      },
+    }));
   }
 
   const left = el('div', { class: 'gen-config' },
@@ -151,13 +146,26 @@ export function renderStoryboard(root) {
         }),
       ),
       el('div', { class: 'field-group' },
-        el('label', { class: 'field-label' }, refCountLabel),
-        refGrid,
+        el('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' } },
+          el('label', { class: 'field-label', style: { margin: 0 } }, refCountLabel),
+          refClearBtn,
+        ),
+        refStripHost,
+        el('div', { class: 'fc-role-legend' },
+          el('span', { class: 'fc-role-pill role-subject' }, 'Subject'),
+          el('span', null, 'Chủ thể'),
+          el('span', { class: 'fc-role-pill role-scene' }, 'Scene'),
+          el('span', null, 'Bối cảnh'),
+          el('span', { class: 'fc-role-pill role-style' }, 'Style'),
+          el('span', null, 'Phong cách'),
+        ),
       ),
       el('div', { class: 'field-group' },
         el('label', { class: 'field-label' }, 'Model gen ảnh'),
         el('select', { class: 'select', id: 'sb2-model', onchange: (e) => {
           form.model = e.target.value;
+          renderRefs();
+          renderDraftScenes();
         } },
           ...IMAGE_MODELS.map(m => el('option', { value: m.key }, m.label)),
         ),
@@ -187,16 +195,58 @@ export function renderStoryboard(root) {
         el('label', { class: 'field-label' }, 'Số luồng song song'),
         el('input', { type: 'number', class: 'input', id: 'sb2-concurrent', min: 1, max: 8, value: form.concurrent, oninput: (e) => { form.concurrent = Math.max(1, Math.min(8, parseInt(e.target.value, 10) || 1)); } }),
       ),
-      el('button', { class: 'btn btn-primary', style: { width: '100%', marginTop: '12px' }, id: 'sb2-go', onclick: generate },
-        icon('sparkles'), 'Tạo Storyboard',
+      el('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '12px' } },
+        el('button', { class: 'btn btn-primary', style: { width: '100%' }, id: 'sb2-plan', onclick: planScenes },
+          icon('edit', 15), 'Viết kịch bản (Bước 1)',
+        ),
+        el('button', { class: 'btn', style: { width: '100%' }, id: 'sb2-go', onclick: generate },
+          icon('sparkles', 15), 'Tạo nhanh 1 bước',
+        ),
       ),
     ),
   );
   layout.appendChild(left);
   renderRefs();
 
-  // ── RIGHT: results ──
+  // ── RIGHT: 2-step draft scenes + results gallery ──
+  const draftCard = el('div', { class: 'card', id: 'sb2-draft-card', style: { marginBottom: '16px' } },
+    el('div', { class: 'card-header', style: { marginBottom: '12px' } },
+      el('div', null,
+        el('h3', { class: 'card-title' }, 'Kịch bản phân cảnh (Bước 1 → Gắn ảnh từng cảnh → Bước 2)'),
+        el('div', { class: 'card-subtitle', id: 'sb2-draft-sub' }, 'Bấm "Viết kịch bản (Bước 1)" hoặc tự thêm cảnh để gán ảnh Subject / Scene / Style cho từng cảnh'),
+      ),
+      el('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+        el('button', {
+          type: 'button',
+          class: 'btn btn-sm btn-ghost',
+          id: 'sb2-add-scene',
+          onclick: () => {
+            form.draftScenes.push({ prompt: '', refs: [] });
+            renderDraftScenes();
+          },
+        }, icon('plus', 14), 'Thêm cảnh'),
+        el('button', {
+          type: 'button',
+          class: 'btn btn-sm btn-danger hidden',
+          id: 'sb2-clear-draft',
+          onclick: () => {
+            form.draftScenes = [];
+            renderDraftScenes();
+          },
+        }, icon('trash', 14), 'Xóa nháp'),
+        el('button', {
+          type: 'button',
+          class: 'btn btn-sm btn-primary hidden',
+          id: 'sb2-gen-draft',
+          onclick: generateFromDraft,
+        }, icon('sparkles', 14), 'Tạo ảnh Storyboard (Bước 2)'),
+      ),
+    ),
+    el('div', { class: 'sb-draft-list', id: 'sb2-draft-list' }),
+  );
+
   const right = el('div', { class: 'gen-results' },
+    draftCard,
     el('div', { class: 'card' },
       el('div', { class: 'card-header' },
         el('h3', { class: 'card-title', id: 'sb2-results-title' }, 'Storyboard'),
@@ -206,12 +256,81 @@ export function renderStoryboard(root) {
       el('div', { id: 'sb2-results' },
         el('div', { class: 'empty' },
           el('div', { class: 'empty-icon' }, icon('image', 32)),
-          el('div', null, 'Nhập ý tưởng + ảnh tham chiếu rồi bấm Tạo Storyboard'),
+          el('div', null, 'Nhập ý tưởng + ảnh tham chiếu rồi bấm Viết kịch bản hoặc Tạo nhanh'),
         ),
       ),
     ),
   );
   layout.appendChild(right);
+
+  function renderDraftScenes() {
+    const listEl = root.querySelector('#sb2-draft-list');
+    const subEl = root.querySelector('#sb2-draft-sub');
+    const clrBtn = root.querySelector('#sb2-clear-draft');
+    const genBtn = root.querySelector('#sb2-gen-draft');
+    if (!listEl) return;
+    clear(listEl);
+    const hasDraft = form.draftScenes.length > 0;
+    if (clrBtn) clrBtn.classList.toggle('hidden', !hasDraft);
+    if (genBtn) genBtn.classList.toggle('hidden', !hasDraft);
+    if (!hasDraft) {
+      if (subEl) subEl.textContent = 'Bấm "Viết kịch bản (Bước 1)" hoặc "+ Thêm cảnh" để sửa prompt & gán ảnh Subject / Scene / Style cho từng cảnh';
+      return;
+    }
+    const cap = refCapForModel(form.model);
+    const withOwnRefs = form.draftScenes.filter(sc => sc.refs && sc.refs.length > 0).length;
+    if (subEl) {
+      subEl.textContent = `${form.draftScenes.length} cảnh · ${withOwnRefs} cảnh có ảnh riêng (tự gộp với ${form.refs.length} ảnh chung bên trái)`;
+    }
+
+    form.draftScenes.forEach((sc, idx) => {
+      if (!Array.isArray(sc.refs)) sc.refs = [];
+      const mergedTotal = countMergedRefs(form.refs, sc.refs, cap);
+      const ta = el('textarea', {
+        class: 'textarea',
+        rows: 2,
+        placeholder: `Mô tả hình ảnh cho Cảnh ${idx + 1}...`,
+        style: { flex: 1, minHeight: '44px' },
+        oninput: (e) => { sc.prompt = e.target.value; },
+      }, sc.prompt || '');
+      ta.value = sc.prompt || '';
+
+      const row = el('div', { class: 'sb-draft-row' },
+        el('div', { class: 'sb-draft-top' },
+          el('div', { class: 'sb-draft-badge' }, `Cảnh ${idx + 1}`),
+          ta,
+          el('button', {
+            type: 'button',
+            class: 'btn btn-icon btn-ghost',
+            title: 'Xóa cảnh này',
+            onclick: () => {
+              form.draftScenes.splice(idx, 1);
+              renderDraftScenes();
+            },
+          }, icon('trash', 14)),
+        ),
+        el('div', { class: 'fc-row-refs-wrap' },
+          el('div', { class: 'fc-row-refs-meta' },
+            el('span', null, `Ảnh tham chiếu riêng Cảnh ${idx + 1} (Subject / Scene / Style)`),
+            el('span', { class: 'fc-row-refs-total' },
+              mergedTotal > 0
+                ? `Tổng gửi AI: ${mergedTotal}/${cap} ảnh (${form.refs.length} chung + ${sc.refs.length} riêng)`
+                : `Chưa gắn ảnh (0/${cap})`),
+          ),
+          renderRefRoleStrip({
+            refs: sc.refs,
+            maxCount: cap,
+            compact: true,
+            emptyLabel: 'Ảnh',
+            ctaLabel: `Thêm vào Cảnh ${idx + 1}`,
+            onChange: () => renderDraftScenes(),
+          }),
+        ),
+      );
+      listEl.appendChild(row);
+    });
+  }
+  renderDraftScenes();
 
   // Restore draft idea from localStorage if empty
   if (!form.idea) {
@@ -230,6 +349,70 @@ export function renderStoryboard(root) {
   root.querySelector('#sb2-count').value = form.count;
   root.querySelector('#sb2-concurrent').value = form.concurrent;
 
+  async function planScenes() {
+    const idea = (form.idea || '').trim();
+    if (!idea && form.refs.length === 0) return toast('Cần nhập ý tưởng hoặc thêm ảnh tham chiếu', 'warning');
+    const planBtn = root.querySelector('#sb2-plan');
+    const fd = new FormData();
+    fd.append('idea', idea);
+    fd.append('count', String(form.count));
+    fd.append('model', form.model);
+    const refItems = toApiRefItems(form.refs);
+    if (refItems.length) fd.append('ref_items_json', JSON.stringify(refItems));
+    setLoading(planBtn, true);
+    try {
+      const res = await api.storyboard.planPrompts(fd);
+      form.draftScenes = (res.prompts || []).map(p => ({ prompt: p, refs: [] }));
+      renderDraftScenes();
+      toast(`Đã viết ${form.draftScenes.length} phân cảnh (${res.model_used}) — gắn ảnh riêng từng cảnh rồi bấm Bước 2`, 'success');
+    } catch (e) {
+      toast(e.message, 'error');
+    } finally {
+      setLoading(planBtn, false);
+    }
+  }
+
+  async function generateFromDraft() {
+    const valid = form.draftScenes
+      .map(sc => ({ prompt: (sc.prompt || '').trim(), refs: sc.refs || [] }))
+      .filter(sc => sc.prompt);
+    if (!valid.length) return toast('Cần ít nhất 1 phân cảnh có prompt', 'warning');
+    if (!(await ensureFlowAccountOrWarn())) return;
+    const genBtn = root.querySelector('#sb2-gen-draft');
+    setLoading(genBtn, true);
+    try {
+      const targetFlowEmail = window.currentFlowAccount?.email || null;
+      const globalRefs = toApiRefItems(form.refs);
+      const perSceneRefs = valid.map(sc => toApiRefItems(sc.refs));
+      const res = await api.storyboard.generate({
+        idea: (form.idea || '').trim(),
+        prompts: valid.map(sc => sc.prompt),
+        model: form.model,
+        aspect_ratio: form.aspect,
+        image_resolution: form.imageResolution || '2k',
+        concurrent: form.concurrent,
+        flow_account_email: targetFlowEmail,
+        global_refs: globalRefs.length ? globalRefs : null,
+        per_scene_refs: perSceneRefs.some(arr => arr.length > 0) ? perSceneRefs : null,
+      });
+      tasksStore.register(res.task_id, 'storyboard', {
+        items: res.prompts,
+        itemIds: res.item_ids || null,
+        aspect: form.aspect,
+        name: res.name || '',
+        idea: (form.idea || '').trim(),
+        flow_account_email: res.flow_account_email || targetFlowEmail,
+      });
+      _taskId = res.task_id;
+      _liveRenderSB();
+      toast(`Đã bắt đầu tạo ${res.prompts.length} cảnh Storyboard`, 'success');
+    } catch (e) {
+      toast(e.message, 'error');
+    } finally {
+      setLoading(genBtn, false);
+    }
+  }
+
   async function generate() {
     const idea = (form.idea || '').trim();
     if (!idea && form.refs.length === 0) return toast('Cần nhập ý tưởng hoặc thêm ảnh tham chiếu', 'warning');
@@ -246,7 +429,10 @@ export function renderStoryboard(root) {
     if (targetFlowEmail) {
       fd.append('flow_account_email', targetFlowEmail);
     }
-    form.refs.forEach(r => fd.append('refs', r.file));
+    const refItems = toApiRefItems(form.refs);
+    if (refItems.length) {
+      fd.append('ref_items_json', JSON.stringify(refItems));
+    }
     _generating = true;
     _liveRenderSB();   // show "đang viết kịch bản" spinner on the current page
     try {
@@ -255,6 +441,7 @@ export function renderStoryboard(root) {
       // Register so WS image events (carrying the prompt) drive the scene cards.
       tasksStore.register(res.task_id, 'storyboard', {
         items: res.prompts,
+        itemIds: res.item_ids || null,
         aspect: form.aspect,
         name: res.name || '',
         idea: idea,

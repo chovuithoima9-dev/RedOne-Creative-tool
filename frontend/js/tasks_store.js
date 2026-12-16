@@ -119,8 +119,8 @@ export const tasksStore = {
       // content gallery groups every N contiguous items as one prompt's
       // variants. Defaults to 1 (flat gallery) for every other page.
       videosPerPrompt: meta.videosPerPrompt || 1,
-      items: (meta.items || []).map(p => ({
-        id: null,
+      items: (meta.items || []).map((p, idx) => ({
+        id: (Array.isArray(meta.itemIds) && meta.itemIds[idx] != null) ? meta.itemIds[idx] : null,
         prompt: typeof p === 'string' ? p : (p.prompt || ''),
         status: 'pending',
         output_url: null,
@@ -469,10 +469,20 @@ function pathToUrl(p) {
   return i >= 0 ? `/files/${s.slice(i + 'outputs/'.length)}` : `/files/${s.split('/').pop()}`;
 }
 
-function findOrClaimSlot(t, itemId) {
+function findOrClaimSlot(t, itemId, prompt = null) {
   // Already claimed?
   for (const it of t.items) {
     if (it.id === itemId) return it;
+  }
+  // Prefer an unclaimed slot whose prompt matches (prevents parallel items
+  // finishing/starting out of order from stealing slot #0 and overwriting its prompt).
+  if (prompt != null && prompt !== '') {
+    for (const it of t.items) {
+      if (it.id == null && it.prompt === prompt) {
+        it.id = itemId;
+        return it;
+      }
+    }
   }
   // Claim first slot without an id
   for (const it of t.items) {
@@ -518,7 +528,7 @@ ws.on('item_status', (d) => {
   if (!d || !d.task_id || d.item_id == null) return;
   const t = tasks.get(d.task_id);
   if (!t) return;
-  const it = findOrClaimSlot(t, d.item_id);
+  const it = findOrClaimSlot(t, d.item_id, d.prompt);
   if (!it) return;
   // Pair prompt↔item by item_id (storyboard: concurrent gen can claim slots
   // out of order; the event carries the correct prompt for this id).
@@ -537,7 +547,7 @@ ws.on('item_completed', (d) => {
   const t = tasks.get(d.task_id);
   log('item_completed', d.task_id, 'in store?', !!t);
   if (!t) return;
-  const it = findOrClaimSlot(t, d.item_id);
+  const it = findOrClaimSlot(t, d.item_id, d.prompt);
   if (!it) return;
   if (d.prompt != null && d.prompt !== '') it.prompt = d.prompt;
   // Only bump counter when transitioning to done
@@ -690,8 +700,9 @@ ws.on('item_error', (d) => {
   if (!d || !d.task_id || d.item_id == null) return;
   const t = tasks.get(d.task_id);
   if (!t) return;
-  const it = findOrClaimSlot(t, d.item_id);
+  const it = findOrClaimSlot(t, d.item_id, d.prompt);
   if (!it) return;
+  if (d.prompt != null && d.prompt !== '') it.prompt = d.prompt;
   if (it.status !== 'error') t.error += 1;
   it.status = 'error';
   it.error = d.error || 'Lỗi không xác định';

@@ -19,14 +19,135 @@ log = logging.getLogger("redone.image")
 router = APIRouter(prefix="/api/image", tags=["image"])
 
 
+VALID_REF_ROLES = ("subject", "scene", "style", "auto")
+_ROLE_ORDER = {"subject": 0, "scene": 1, "style": 2, "auto": 3}
+
+
+class RefImageItem(BaseModel):
+    path: str
+    role: str = "auto"   # "subject" | "scene" | "style" | "auto"
+
+
+def ref_cap_for_model(model: str) -> int:
+    """Google Flow reference image cap: 14 for Nano Banana 3, 10 for earlier models."""
+    return 14 if str(model or "").lower() == "nano_banana_3" else 10
+
+
+def normalize_ref_role(role: Optional[str]) -> str:
+    r = str(role or "auto").strip().lower()
+    return r if r in VALID_REF_ROLES else "auto"
+
+
+def normalize_ref_items(raw_items: Optional[list]) -> list[dict]:
+    """Normalize mixed string paths or {path, role} dicts/models into [{path, role}]."""
+    out: list[dict] = []
+    for it in raw_items or []:
+        if isinstance(it, RefImageItem):
+            p = (it.path or "").strip()
+            r = normalize_ref_role(it.role)
+        elif isinstance(it, dict):
+            p = str(it.get("path") or "").strip()
+            r = normalize_ref_role(it.get("role"))
+        elif isinstance(it, str):
+            p = it.strip()
+            r = "auto"
+        else:
+            continue
+        if p:
+            out.append({"path": p, "role": r})
+    return out
+
+
+def _norm_path_key(p: str) -> str:
+    try:
+        return str(Path(p).resolve()).lower()
+    except Exception:
+        return p.strip().lower()
+
+
+def merge_and_order_refs(
+    global_items: Optional[list],
+    row_items: Optional[list],
+    model: str = "nano_banana_3",
+) -> list[dict]:
+    """Merge global + per-prompt reference images, deduplicate (row non-auto role wins),
+    order deterministically [subject -> scene -> style -> auto], and cap to model limit."""
+    ordered_keys: list[str] = []
+    by_key: dict[str, dict] = {}
+    for item in normalize_ref_items(global_items):
+        k = _norm_path_key(item["path"])
+        if k not in by_key:
+            ordered_keys.append(k)
+            by_key[k] = dict(item)
+        elif item["role"] != "auto" and by_key[k]["role"] == "auto":
+            by_key[k]["role"] = item["role"]
+
+    for item in normalize_ref_items(row_items):
+        k = _norm_path_key(item["path"])
+        if k not in by_key:
+            ordered_keys.append(k)
+            by_key[k] = dict(item)
+        elif item["role"] != "auto":
+            by_key[k]["role"] = item["role"]
+
+    merged = [by_key[k] for k in ordered_keys]
+    # Python's Timsort is stable: preserves insertion order within each role bucket.
+    merged.sort(key=lambda x: _ROLE_ORDER.get(x["role"], 3))
+    return merged[: ref_cap_for_model(model)]
+
+
+def _format_image_indices(indices: list[int]) -> str:
+    if len(indices) == 1:
+        return f"Image {indices[0]}"
+    if len(indices) == 2:
+        return f"Images {indices[0]} and {indices[1]}"
+    return f"Images {', '.join(str(i) for i in indices[:-1])} and {indices[-1]}"
+
+
+def build_role_guided_prompt(user_prompt: str, ordered_refs: list[dict]) -> str:
+    """Prepend concise 1-based image role instructions ONLY when at least one reference
+    has an explicit subject/scene/style role. Returns user_prompt verbatim if all are auto."""
+    groups: dict[str, list[int]] = {"subject": [], "scene": [], "style": []}
+    for idx, ref in enumerate(ordered_refs or [], start=1):
+        role = normalize_ref_role(ref.get("role") if isinstance(ref, dict) else "auto")
+        if role in groups:
+            groups[role].append(idx)
+
+    clauses: list[str] = []
+    if groups["subject"]:
+        verb = "are" if len(groups["subject"]) > 1 else "is"
+        clauses.append(
+            f"{_format_image_indices(groups['subject'])} {verb} the SUBJECT "
+            "(preserve the exact subject/character/object identity and appearance)"
+        )
+    if groups["scene"]:
+        verb = "are" if len(groups["scene"]) > 1 else "is"
+        clauses.append(
+            f"{_format_image_indices(groups['scene'])} {verb} the SCENE "
+            "(use as the background/environment/setting)"
+        )
+    if groups["style"]:
+        verb = "are" if len(groups["style"]) > 1 else "is"
+        clauses.append(
+            f"{_format_image_indices(groups['style'])} {verb} the STYLE "
+            "(apply this visual art style, color palette, and lighting)"
+        )
+    if not clauses:
+        return user_prompt
+    header = f"Reference image roles: {'; '.join(clauses)}."
+    return f"{header}\n\n{user_prompt}" if user_prompt else header
+
+
 class StartImageRequest(BaseModel):
     prompts: list[str]
     model: str = "nano_banana_3"       # nano_banana_3 | nano_banana_2 | nano_banana_lite | nano_banana_pro
     aspect_ratio: str = "1:1"
-    image_resolution: str = "1k"       # "1k" | "2k" (native 2K supported on Nano Banana 3)
+    image_resolution: str = "1k"       # "1k" | "2k" | "4k" | "8k"
     count_per_prompt: int = 1
     concurrent: int = 1                 # số luồng song song
-    reference_image_paths: Optional[list[str]] = None  # already uploaded
+    reference_image_paths: Optional[list[str]] = None                     # legacy global paths
+    reference_items: Optional[list[RefImageItem]] = None                  # global refs with roles
+    per_prompt_reference_items: Optional[list[list[RefImageItem]]] = None # per-prompt refs with roles
     task_name: Optional[str] = None
     flow_account_email: Optional[str] = None
 
@@ -197,30 +318,51 @@ async def generate_image_item(client, task: dict, item: dict) -> bool:
     if not _res.get("ok", True):
         _msg = _res.get("message") or "Hết credit nội bộ — liên hệ lead để được cấp thêm."
         db.update_item(item_id, status=ItemStatus.ERROR.value, error_message=_msg)
-        await hub.broadcast("item_error", {"task_id": task_id, "item_id": item_id, "error": _msg})
+        await hub.broadcast("item_error", {
+            "task_id": task_id, "item_id": item_id, "error": _msg,
+            "prompt": item.get("prompt", ""),
+        })
         await _broadcast_progress_img(task_id)
         return False
     _rid = _res.get("reservation_id")
     try:
         extra = json.loads(item.get("extra_json") or "{}")
-        ref_paths = extra.get("reference_images") or []
-        ref_media_ids = []
-        for p in ref_paths:
+        raw_ref_items = extra.get("reference_items") or extra.get("reference_images") or []
+        ref_items = normalize_ref_items(raw_ref_items)
+        ref_media_ids: list[str] = []
+        uploaded_refs: list[dict] = []
+        existing_refs: list[dict] = []
+        for ref_it in ref_items:
+            p = ref_it["path"]
             if Path(p).exists():
+                existing_refs.append(ref_it)
                 try:
                     mid = await client.upload_image(p)
                     if mid:
                         ref_media_ids.append(mid)
+                        uploaded_refs.append(ref_it)
                 except Exception as e:
                     log.warning(f"Upload ref image failed: {e}")
 
+        # Keep 1-based Image N indices strictly aligned with the exact list sent to generate_image().
+        if ref_media_ids:
+            refs_for_gen = ref_media_ids
+            refs_for_prompt = uploaded_refs
+        elif existing_refs:
+            refs_for_gen = [r["path"] for r in existing_refs]
+            refs_for_prompt = existing_refs
+        else:
+            refs_for_gen = None
+            refs_for_prompt = []
+
+        eff_prompt = build_role_guided_prompt(item["prompt"], refs_for_prompt)
         target_res = str(extra.get("image_resolution") or "2k").lower()
         gen_res = "1k" if target_res == "1k" else "2k"
         result = await client.generate_image(
-            prompt=item["prompt"],
+            prompt=eff_prompt,
             model_key=model,
             aspect_ratio=aspect,
-            reference_images=ref_media_ids or ref_paths or None,
+            reference_images=refs_for_gen,
             image_resolution=gen_res,
         )
 
@@ -350,6 +492,7 @@ async def generate_image_item(client, task: dict, item: dict) -> bool:
         db.update_item(item_id, status=ItemStatus.ERROR.value, error_message=msg)
         await hub.broadcast("item_error", {
             "task_id": task_id, "item_id": item_id, "error": msg,
+            "prompt": item.get("prompt", ""),
         })
         await hub_client.commit_result(_rid, "error", kind="image", model=model,
                                        credit_cost=_cost, prompt=item.get("prompt", ""))
@@ -361,6 +504,7 @@ async def generate_image_item(client, task: dict, item: dict) -> bool:
         await hub.broadcast("item_error", {
             "task_id": task_id, "item_id": item_id,
             "error": friendly, "error_detail": raw,
+            "prompt": item.get("prompt", ""),
         })
         await hub_client.commit_result(_rid, "error", kind="image", model=model,
                                        credit_cost=_cost, prompt=item.get("prompt", ""))
@@ -518,16 +662,25 @@ async def start_image_task(body: StartImageRequest):
     )
     raw_res = str(body.image_resolution or "2k").lower()
     img_res = raw_res if raw_res in ("1k", "2k", "4k", "8k") else "2k"
-    extra_global: dict = {"image_resolution": img_res}
-    if body.reference_image_paths:
-        extra_global["reference_images"] = body.reference_image_paths
-    for p in expanded:
-        db.add_task_item(task_id, p, extra=extra_global or None)
+    global_refs = body.reference_items if body.reference_items is not None else body.reference_image_paths
+    per_prompt_refs = body.per_prompt_reference_items or []
+
+    created_item_ids: list[int] = []
+    for idx, p in enumerate(body.prompts):
+        row_refs = per_prompt_refs[idx] if idx < len(per_prompt_refs) else None
+        merged_refs = merge_and_order_refs(global_refs, row_refs, body.model)
+        item_extra: dict = {"image_resolution": img_res}
+        if merged_refs:
+            item_extra["reference_items"] = merged_refs
+            item_extra["reference_images"] = [r["path"] for r in merged_refs]
+        for _ in range(body.count_per_prompt):
+            created_item_ids.append(db.add_task_item(task_id, p, extra=item_extra))
 
     position = await queue.enqueue("image", task_id, _process_image_task, flow_account_email=flow_acc)
     return {
         "task_id": task_id,
         "items": len(expanded),
+        "item_ids": created_item_ids,
         "queue_position": position,
         "queued": position > 0,
         "flow_account_email": flow_acc,

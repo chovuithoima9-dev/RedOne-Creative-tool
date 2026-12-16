@@ -382,7 +382,8 @@ def interpolation_model_for(quality: str, duration: int = 8) -> str:
     """Model key for first+last-frame interpolation (nprQif / Loop video)."""
     d = clamp_duration(quality, duration)
     if quality == "omni_flash":
-        return f"macaron_cookie_i2v_fl_{d}s"
+        # Confirmed from Google Flow HTrJv: macaron_cookie_i2v_fl_* supports 3s..10s (no 15s FL model).
+        return f"macaron_cookie_i2v_fl_{min(d, 10)}s"
     if quality == "lite_lp":
         return {
             4: "veo_3_1_i2v_s_lite_4s_fl_low_priority",

@@ -572,17 +572,20 @@ class FlowSession:
         Priority order for `/asb/<token>` URLs:
         - Images: `flow.google.com/asb/<token>=d?authuser=<N>` (same-origin full-res download,
           confirmed in HAR Entry 110) -> `lh3.googleusercontent.com/asb/<token>=s0` -> bare URL.
-        - Videos: `flow.google.com/asb/<token>=d` -> `flow.google.com/asb/<token>=dv` -> bare URL.
+        - Videos: `flow.google.com/asb/<token>=mm,22,15?authuser=<N>` (confirmed from live Google Flow
+          `<video src>`, Dec 2026 — `=d` returns the JPEG poster thumbnail and `=dv` returns HTTP 500)
+          -> `=mm,18` -> `=dv` -> bare URL.
         """
         candidates: list[str] = []
         if "/asb/" in (url or ""):
-            same_origin_d = rewrite_asb_download_url(url, self.auth_index, "=d")
-            candidates.append(same_origin_d)
             if is_video:
-                same_origin_dv = rewrite_asb_download_url(url, self.auth_index, "=dv")
-                if same_origin_dv not in candidates:
-                    candidates.append(same_origin_dv)
+                for suffix in ("=mm,22,15", "=m22", "=m18", "=dv", "=d"):
+                    cand = rewrite_asb_download_url(url, self.auth_index, suffix)
+                    if cand not in candidates:
+                        candidates.append(cand)
             else:
+                same_origin_d = rewrite_asb_download_url(url, self.auth_index, "=d")
+                candidates.append(same_origin_d)
                 fife_s0 = normalize_fife_image_url(url, self.auth_index)
                 if fife_s0 not in candidates:
                     candidates.append(fife_s0)

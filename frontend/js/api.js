@@ -119,6 +119,8 @@ export const api = {
 
   storyboard: {
     start: (form) => request('POST', '/api/storyboard/start', { form }),
+    planPrompts: (form) => request('POST', '/api/storyboard/plan-prompts', { form }),
+    generate: (payload) => request('POST', '/api/storyboard/generate', { body: payload }),
   },
 
   media: {

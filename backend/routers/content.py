@@ -32,10 +32,11 @@ class StartTaskRequest(BaseModel):
     duration: int = 8                # 4 | 6 | 8 | 10 | 15 (10/15 for omni_flash)
     concurrent: int = 1
     videos_per_prompt: int = 1       # 1..4 — số video tạo cho mỗi prompt (i2v: cùng 1 ảnh → N video)
-    reference_images: Optional[list[str]] = None  # uploaded image paths
+    reference_images: Optional[list[Optional[str]]] = None  # per-prompt start/ingredient image paths
+    end_images: Optional[list[Optional[str]]] = None        # per-prompt end frame image paths (Frames mode)
     character_images: Optional[dict] = None
-    loop: bool = False               # I2V "Loop video": reuse the image as first+last frame
-    video_mode: Optional[str] = "start_image"  # start_image | start_end_image | components
+    loop: bool = False               # I2V "Loop video": reuse start image as last frame when end_image is empty
+    video_mode: Optional[str] = "start_image"  # start_image | start_end_image | frames | components
     task_name: Optional[str] = None
     flow_account_email: Optional[str] = None
 
@@ -162,6 +163,7 @@ async def run_item_bounded(item: dict, coro, timeout: float = ITEM_HARD_TIMEOUT)
         db.update_item(item["id"], status=ItemStatus.ERROR.value, error_message=msg)
         await hub.broadcast("item_error", {
             "task_id": item.get("task_id"), "item_id": item["id"], "error": msg,
+            "prompt": item.get("prompt", ""),
         })
         return False
 
@@ -275,33 +277,59 @@ async def generate_content_item(client, task: dict, item: dict) -> bool:
     _reserved = False
     try:
         ref_image_path = None
+        end_image_path = None
         loop = False
         video_mode = "start_image"
         if item.get("extra_json"):
             extra = json.loads(item["extra_json"])
             ref_image_path = extra.get("reference_image")
+            end_image_path = extra.get("end_image")
             loop = bool(extra.get("loop"))
-            video_mode = extra.get("video_mode", "start_end_image" if loop else "start_image")
+            video_mode = extra.get("video_mode", "start_end_image" if (end_image_path or loop) else "start_image")
         ref_media = None
+        end_media = None
         has_ref = bool(ref_image_path and Path(ref_image_path).exists())
+        has_end = bool(end_image_path and Path(end_image_path).exists())
         if has_ref:
             try:
                 ref_media = await client.upload_image(ref_image_path)
             except Exception as up_err:
-                log.warning(f"client.upload_image error: {up_err} — FlowUIWorker will attach reference image directly from disk")
+                log.warning(f"client.upload_image (start) error: {up_err} — FlowUIWorker will attach directly from disk")
+        if has_end:
+            same_as_start = False
+            if has_ref:
+                try:
+                    same_as_start = Path(end_image_path).resolve() == Path(ref_image_path).resolve()
+                except Exception:
+                    same_as_start = (str(end_image_path) == str(ref_image_path))
+            if same_as_start:
+                end_media = ref_media
+            else:
+                try:
+                    end_media = await client.upload_image(end_image_path)
+                except Exception as up_err:
+                    log.warning(f"client.upload_image (end) error: {up_err} — FlowUIWorker will attach directly from disk")
 
-        # "Loop video" or "start_end_image" only applies with a reference image — it reuses that
-        # image as BOTH first and last frame (interpolation) so the clip ends
-        # where it started. No ref image → nothing to loop.
-        is_loop = (loop or video_mode == "start_end_image") and has_ref
-        is_components = (video_mode in ("components", "ingredients", "r2v")) and has_ref
+        # Per-item video mode resolution:
+        # - Ingredients/Components uses MZZa6b (ignores end_image).
+        # - Frames with Start + End (or Loop) uses nprQif interpolation.
+        # - Frames with Start only uses eb1hJf start-frame I2V.
+        is_components = (str(video_mode).lower() in ("components", "ingredients", "r2v")) and has_ref
+        is_first_last = has_ref and (not is_components) and (
+            has_end or loop or (video_mode == "start_end_image" and not end_image_path)
+        )
+        eff_video_mode = "components" if is_components else ("start_end_image" if is_first_last else "start_image")
+        effective_end_image = None
+        if is_first_last:
+            effective_end_image = (end_media or end_image_path) if has_end else (ref_media or ref_image_path)
+
         mode = "i2v" if has_ref else "t2v"
         eff_quality = quality
         duration_s = int(task.get("duration") or 8)
         if is_components:
             # Reference-to-Video (Ingredients / Components).
             model_key = r2v_model_for(eff_quality, duration_s)
-        elif is_loop:
+        elif is_first_last:
             # Interpolation model (first+last frame via nprQif).
             model_key = interpolation_model_for(eff_quality, duration_s)
         else:
@@ -315,7 +343,10 @@ async def generate_content_item(client, task: dict, item: dict) -> bool:
         if not _res.get("ok", True):
             _msg = _res.get("message") or "Hết credit nội bộ — liên hệ lead để được cấp thêm."
             db.update_item(item_id, status=ItemStatus.ERROR.value, error_message=_msg)
-            await hub.broadcast("item_error", {"task_id": task_id, "item_id": item_id, "error": _msg})
+            await hub.broadcast("item_error", {
+                "task_id": task_id, "item_id": item_id, "error": _msg,
+                "prompt": item.get("prompt", ""),
+            })
             return False
         _rid = _res.get("reservation_id")
 
@@ -327,10 +358,10 @@ async def generate_content_item(client, task: dict, item: dict) -> bool:
                 model_key=model_key,
                 aspect_ratio=aspect,
                 reference_image=ref_media,
-                end_image=(ref_media if is_loop else None),   # same image → loop
+                end_image=effective_end_image,
                 duration=duration_s,
                 ref_image_path=ref_image_path,
-                video_mode=video_mode,
+                video_mode=eff_video_mode,
             )
             done_state = await client.wait_for_completion(workflow)
             if done_state and done_state.get("state") != "FAILED":
@@ -396,6 +427,7 @@ async def generate_content_item(client, task: dict, item: dict) -> bool:
         db.update_item(item_id, status=ItemStatus.ERROR.value, error_message=msg)
         await hub.broadcast("item_error", {
             "task_id": task_id, "item_id": item_id, "error": msg,
+            "prompt": item.get("prompt", ""),
         })
         if _reserved:
             await hub_client.commit_result(_rid, "error", kind="video", model=model_key,
@@ -408,6 +440,7 @@ async def generate_content_item(client, task: dict, item: dict) -> bool:
         await hub.broadcast("item_error", {
             "task_id": task_id, "item_id": item_id,
             "error": friendly, "error_detail": raw,
+            "prompt": item.get("prompt", ""),
         })
         if _reserved:
             await hub_client.commit_result(_rid, "error", kind="video", model=model_key,
@@ -542,12 +575,57 @@ async def _process_task(task_id: int):
         _active_tasks.pop(task_id, None)
 
 
+def _build_content_item_extra(
+    mode: str,
+    video_mode: Optional[str],
+    loop: bool,
+    start_ref: Optional[str],
+    end_ref: Optional[str],
+    prompt_index: int,
+) -> dict:
+    """Resolve per-prompt extra_json for T2V, Ingredients, Start-only, Start+End, or Loop."""
+    if (mode or "").lower() != "i2v":
+        return {}
+    vm = (video_mode or "start_image").lower()
+    is_components = vm in ("components", "ingredients", "r2v")
+    if is_components:
+        if start_ref:
+            return {"reference_image": start_ref, "video_mode": "components"}
+        return {}
+    # Frames mode: allow per-prompt Start-only OR Start+End OR Loop
+    if end_ref and not start_ref:
+        raise HTTPException(
+            400,
+            f"Prompt #{prompt_index + 1} đã chọn ảnh Cuối nhưng thiếu ảnh Đầu — hãy thêm ảnh Đầu trước khi render.",
+        )
+    if not start_ref:
+        return {}
+    extra: dict = {"reference_image": start_ref}
+    if end_ref:
+        extra["end_image"] = end_ref
+        extra["video_mode"] = "start_end_image"
+    elif loop or vm == "start_end_image":
+        extra["video_mode"] = "start_end_image"
+        extra["loop"] = True
+    else:
+        extra["video_mode"] = "start_image"
+    return extra
+
+
 @router.post("/start")
 async def start_content_task(body: StartTaskRequest):
     if not body.prompts:
         raise HTTPException(400, "Prompts required")
     if not 1 <= body.videos_per_prompt <= 4:
         raise HTTPException(400, "videos_per_prompt phải từ 1 đến 4")
+    # Validate and precompute per-prompt extra BEFORE creating DB task row
+    item_extras: list[dict] = []
+    for i in range(len(body.prompts)):
+        start_ref = body.reference_images[i] if (body.reference_images and i < len(body.reference_images)) else None
+        end_ref = body.end_images[i] if (body.end_images and i < len(body.end_images)) else None
+        item_extras.append(
+            _build_content_item_extra(body.mode, body.video_mode, body.loop, start_ref, end_ref, i)
+        )
     task_name = (body.task_name or "").strip() or f"video_{int(time.time())}"
     flow_acc = body.flow_account_email.strip().lower() if body.flow_account_email else None
     # Clamp duration to what the chosen model actually supports
@@ -566,30 +644,18 @@ async def start_content_task(body: StartTaskRequest):
         user_email=hub_client.current_user_email(),
         flow_account_email=flow_acc,
     )
+    created_item_ids: list[int] = []
     for i, p in enumerate(body.prompts):
-        extra = {}
-        # reference_images may contain None for prompts without an image
-        # (mixed I2V/T2V batch) — only store the field when actually set.
-        if body.reference_images and i < len(body.reference_images):
-            ref = body.reference_images[i]
-            if ref:
-                extra["reference_image"] = ref
-                if body.video_mode:
-                    extra["video_mode"] = body.video_mode
-                elif body.loop:
-                    extra["video_mode"] = "start_end_image"
-                else:
-                    extra["video_mode"] = "start_image"
-                if body.loop:
-                    extra["loop"] = True   # reuse this image as the last frame too
-        # N video mỗi prompt — mỗi bản mang cùng `extra` (i2v: cùng ảnh frame-đầu → N video khác seed).
+        extra = item_extras[i]
+        # N video mỗi prompt — mỗi bản mang cùng `extra` (giữ nguyên cặp ảnh Đầu/Cuối → N video khác seed).
         for _ in range(body.videos_per_prompt):
-            db.add_task_item(task_id, p, extra=extra or None)
+            created_item_ids.append(db.add_task_item(task_id, p, extra=extra or None))
 
     position = await queue.enqueue("content", task_id, _process_task, flow_account_email=flow_acc)
     return {
         "task_id": task_id,
         "items": len(body.prompts) * body.videos_per_prompt,
+        "item_ids": created_item_ids,
         "queue_position": position,
         "queued": position > 0,
         "flow_account_email": flow_acc,

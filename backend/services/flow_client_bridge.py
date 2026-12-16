@@ -2351,8 +2351,12 @@ class BridgeFlowClient(FlowClient):
             except Exception as e:
                 log.warning(f"(bridge) Direct video download error (falling back to extension): {e}")
 
-            # Path 2: Fallback via Chrome extension proxy on same-origin flow.google.com/asb/...=d
-            ext_url = rewrite_asb_download_url(download_url, auth_index, "=d") if "/asb/" in download_url else download_url
+            # Path 2: Fallback via Chrome extension proxy on same-origin flow.google.com/asb/...=mm,22,15
+            ext_url = (
+                rewrite_asb_download_url(download_url, auth_index, "=mm,22,15")
+                if "/asb/" in download_url
+                else download_url
+            )
             try:
                 status, body, _ = await bridge.proxy_fetch_binary(
                     url=ext_url,
@@ -2410,7 +2414,11 @@ class BridgeFlowClient(FlowClient):
         except Exception as e:
             log.warning(f"(bridge) Direct download_video error: {e}")
 
-        ext_url = rewrite_asb_download_url(url, auth_index, "=d") if "/asb/" in url else url
+        ext_url = (
+            rewrite_asb_download_url(url, auth_index, "=mm,22,15")
+            if "/asb/" in url
+            else url
+        )
         try:
             status, body, _ = await bridge.proxy_fetch_binary(
                 url=ext_url, method="GET", timeout_ms=300000,

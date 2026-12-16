@@ -20,8 +20,10 @@ const form = {
   loop: false,        // I2V "Loop video": dùng cùng 1 ảnh làm khung đầu + khung cuối
   taskName: '',
   // Per-prompt reference images (I2V): same index as prompts
-  //   refs[i] = { path, previewUrl, name } | null
+  //   refs[i]    = Start / Ingredient image { path, previewUrl, name } | null
+  //   endRefs[i] = End frame image (Frames mode) { path, previewUrl, name } | null
   refs: [],
+  endRefs: [],
 };
 
 // Last task the user was viewing (module-level → survives SPA navigation).
@@ -349,6 +351,11 @@ export function renderContent(root) {
     } else {
       msg = `Sẽ tiêu tốn ${totalVideos * info.perVideoUltra} credit (${totalVideos} video × ${info.perVideoUltra} cr)`;
     }
+    const isFramesMode = form.mode === 'i2v' && form.videoMode !== 'components';
+    const hasAnyFL = isFramesMode && (form.loop || form.endRefs.some(Boolean));
+    if (form.quality === 'omni_flash' && parseInt(form.duration, 10) > 10 && hasAnyFL) {
+      msg += ' · Lưu ý: dòng có ảnh Cuối tự chạy tối đa 10s (30 cr)';
+    }
     help.textContent = msg;
     help.classList.toggle('is-free', info.perVideoUltra === 0);
   }
@@ -361,7 +368,7 @@ export function renderContent(root) {
     const i2vBlock = root.querySelector('#i2v-image-block');
     if (i2vBlock) i2vBlock.style.display = form.mode === 'i2v' ? 'block' : 'none';
 
-    // 2. Frames | Ingredients (shown only in I2V mode)
+    // 2. Frames | Ingredients + compact Loop switch (shown only in I2V mode)
     const vmodeWrap = root.querySelector('#cnt-vmode-wrap');
     const vmodeSeg = root.querySelector('#cnt-vmode-seg');
     const framesSub = root.querySelector('#cnt-frames-sub');
@@ -376,6 +383,8 @@ export function renderContent(root) {
           onclick: () => {
             if (form.videoMode === 'components') form.videoMode = 'start_image';
             renderSegmentedControls();
+            refreshList();
+            updateQualityHelp();
           },
         }, icon('image', 14), 'Frames'),
         el('button', {
@@ -385,34 +394,34 @@ export function renderContent(root) {
             form.videoMode = 'components';
             form.loop = false;
             renderSegmentedControls();
+            refreshList();
+            updateQualityHelp();
           },
         }, icon('apps', 14), 'Ingredients'),
       );
       clear(framesSub);
       framesSub.style.display = !isIngredients ? 'flex' : 'none';
       if (!isIngredients) {
-        const subSeg = el('div', { class: 'fc-seg fc-seg-2', style: { flex: '1' } },
+        const loopRow = el('div', { class: 'fc-loop-row' },
+          el('div', { class: 'fc-loop-text' },
+            el('div', { class: 'fc-loop-title' }, 'Loop video (Đầu = Cuối)'),
+            el('div', { class: 'fc-loop-sub' }, 'Tự lặp ảnh Đầu nếu ô Cuối trống'),
+          ),
           el('button', {
             type: 'button',
-            class: `fc-seg-btn${form.videoMode !== 'start_end_image' ? ' is-active' : ''}`,
-            style: { minHeight: '28px', fontSize: '11.5px' },
-            onclick: () => { form.videoMode = 'start_image'; renderSegmentedControls(); },
-          }, 'Frame đầu'),
-          el('button', {
-            type: 'button',
-            class: `fc-seg-btn${form.videoMode === 'start_end_image' ? ' is-active' : ''}`,
-            style: { minHeight: '28px', fontSize: '11.5px' },
-            onclick: () => { form.videoMode = 'start_end_image'; renderSegmentedControls(); },
-          }, 'Đầu & Cuối'),
+            role: 'switch',
+            'aria-checked': String(Boolean(form.loop)),
+            class: `fc-switch${form.loop ? ' is-on' : ''}`,
+            title: 'Dùng ảnh Đầu làm ảnh Cuối cho các dòng chưa chọn ảnh Cuối riêng',
+            onclick: () => {
+              form.loop = !form.loop;
+              renderSegmentedControls();
+              refreshList();
+              updateQualityHelp();
+            },
+          }, el('span', { class: 'fc-switch-knob' })),
         );
-        const loopBtn = el('button', {
-          type: 'button',
-          class: `btn btn-sm${form.loop ? ' btn-primary' : ' btn-ghost'}`,
-          style: { height: '34px', padding: '0 10px', flexShrink: '0' },
-          title: 'Dùng cùng 1 ảnh làm frame đầu và frame cuối',
-          onclick: () => { form.loop = !form.loop; renderSegmentedControls(); },
-        }, icon('refresh', 13), 'Loop');
-        framesSub.append(subSeg, loopBtn);
+        framesSub.appendChild(loopRow);
       }
     }
 
@@ -579,6 +588,7 @@ export function renderContent(root) {
     // block — JS would throw SyntaxError if we used the same name twice
     // in this function scope.
     const headerCount = form.refs.filter(Boolean).length;
+    const endHeaderCount = form.endRefs.filter(Boolean).length;
     if (headerCount === 0) return;   // all slots null → treat as empty
     const header = el('div', {
       style: {
@@ -587,21 +597,24 @@ export function renderContent(root) {
       },
     },
       el('span', { class: 'field-help', style: { fontWeight: 600, color: 'var(--text)' } },
-        `${headerCount} ảnh đã upload`),
+        endHeaderCount > 0
+          ? `${headerCount} ảnh Đầu · ${endHeaderCount} ảnh Cuối`
+          : `${headerCount} ảnh Đầu đã nạp`),
       el('button', {
         class: 'btn btn-sm btn-ghost',
         style: { color: 'var(--accent-red, #ef4444)' },
         title: 'Xóa tất cả ảnh tham chiếu — prompts vẫn giữ nguyên',
         onclick: async () => {
           const { confirm } = await import('../ui.js');
-          if (!await confirm(
-            `Xóa tất cả ${headerCount} ảnh đã upload?\n\nPrompts sẽ giữ nguyên — chỉ ảnh tham chiếu bị xóa.`,
-            'Xác nhận xóa ảnh',
-          )) return;
+          const msg = endHeaderCount > 0
+            ? `Xóa tất cả ${headerCount} ảnh Đầu và ${endHeaderCount} ảnh Cuối?\n\nPrompts sẽ giữ nguyên — chỉ ảnh tham chiếu bị xóa.`
+            : `Xóa tất cả ${headerCount} ảnh đã upload?\n\nPrompts sẽ giữ nguyên — chỉ ảnh tham chiếu bị xóa.`;
+          if (!await confirm(msg, 'Xác nhận xóa ảnh')) return;
           form.refs = [];
+          form.endRefs = [];
           refreshRefPairing();
           refreshList();
-          toast(`Đã xóa ${headerCount} ảnh`, 'info');
+          toast('Đã xóa tất cả ảnh tham chiếu', 'info');
         },
       }, icon('trash', 12), 'Xóa tất cả'),
     );
@@ -708,9 +721,95 @@ export function renderContent(root) {
   // Restore on mount
   refreshRefPairing();
 
-  // Prompt list — in I2V mode each row shows its paired reference image
+  // Prompt list — in I2V Frames mode each row shows [Đầu] ↔ [Cuối];
+  // in Ingredients mode each row shows a single [Ảnh] slot.
   const list = root.querySelector('#cnt-list');
   const countEl = root.querySelector('#cnt-count');
+
+  async function uploadFileToRowSlot(file, idx, slot = 'start') {
+    if (!file) return;
+    try {
+      const r = await api.content.uploadImage(file);
+      const entry = {
+        path: r.path,
+        previewUrl: await makeThumbnail(file),
+        name: file.name,
+      };
+      if (slot === 'end') form.endRefs[idx] = entry;
+      else form.refs[idx] = entry;
+      refreshList();
+      refreshRefPairing();
+      const label = slot === 'end' ? 'ảnh Cuối' : 'ảnh Đầu';
+      toast(`Đã tải ${label} cho prompt ${idx + 1}`, 'success');
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  function attachSlotDrop(slotWrap, idx, slot) {
+    slotWrap.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      slotWrap.classList.add('is-dragover');
+    });
+    slotWrap.addEventListener('dragleave', () => slotWrap.classList.remove('is-dragover'));
+    slotWrap.addEventListener('drop', (e) => {
+      e.preventDefault();
+      slotWrap.classList.remove('is-dragover');
+      const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (!file || !file.type.startsWith('image/')) return;
+      uploadFileToRowSlot(file, idx, slot);
+    });
+  }
+
+  function makeFrameSlot(idx, slot, refObj, { label, isLoopGhost = false } = {}) {
+    const slotLabel = label || (slot === 'end' ? 'Cuối' : 'Đầu');
+    const wrap = el('div', { class: 'fc-frame-slot-wrap' });
+    attachSlotDrop(wrap, idx, slot);
+
+    if (refObj) {
+      const btn = el('button', {
+        type: 'button',
+        class: `fc-frame-slot is-filled${isLoopGhost ? ' is-loop-ghost' : ''}`,
+        title: isLoopGhost
+          ? `Loop đang bật (tự lấy ảnh Đầu làm ảnh Cuối). Bấm hoặc kéo thả để chọn ảnh Cuối riêng cho prompt ${idx + 1}.`
+          : `${slotLabel} (Prompt ${idx + 1}): ${refObj.name} — Bấm để đổi từ Thư viện / Máy tính`,
+        onclick: () => pickImageForRow(idx, slot),
+      },
+        el('img', { src: refObj.previewUrl, alt: refObj.name || slotLabel }),
+        el('span', { class: `fc-frame-tag${isLoopGhost ? ' is-loop' : ''}` }, isLoopGhost ? 'Loop' : slotLabel),
+      );
+      wrap.appendChild(btn);
+      if (!isLoopGhost) {
+        wrap.appendChild(el('button', {
+          type: 'button',
+          class: 'fc-frame-clear',
+          title: `Gỡ ảnh ${slotLabel}`,
+          onclick: (e) => {
+            e.stopPropagation();
+            if (slot === 'end') {
+              form.endRefs[idx] = null;
+              form.endRefs = trimTrailingNulls(form.endRefs);
+            } else {
+              form.refs[idx] = null;
+              form.refs = trimTrailingNulls(form.refs);
+            }
+            refreshList();
+            refreshRefPairing();
+          },
+        }, icon('x', 10)));
+      }
+    } else {
+      wrap.appendChild(el('button', {
+        type: 'button',
+        class: 'fc-frame-slot is-empty',
+        title: `Chọn hoặc kéo thả ảnh ${slotLabel} cho prompt ${idx + 1} (Thư viện / Máy tính)`,
+        onclick: () => pickImageForRow(idx, slot),
+      },
+        icon('plus', 14),
+        el('span', { class: 'fc-frame-empty-lbl' }, slotLabel),
+      ));
+    }
+    return wrap;
+  }
+
   function refreshList() {
     // Preserve the column's scroll position. clear()ing the list collapses
     // its height, so the browser clamps the scroll container's scrollTop to 0
@@ -719,52 +818,71 @@ export function renderContent(root) {
     const _scrollTop = _scroller ? _scroller.scrollTop : 0;
     clear(list);
     const isI2V = form.mode === 'i2v';
+    const isFrames = isI2V && form.videoMode !== 'components';
+    let flRowCount = 0;
+
     form.prompts.forEach((p, i) => {
-      const ref = form.refs[i];
-      const thumbOrSlot = isI2V
-        ? (ref
-            ? el('img', {
-                src: ref.previewUrl,
-                title: `Ảnh ${i + 1}: ${ref.name}`,
-                style: {
-                  width: '56px', height: '56px', objectFit: 'cover',
-                  borderRadius: '8px', border: '1px solid var(--border)',
-                  flexShrink: 0, cursor: 'pointer',
-                },
-                onclick: () => pickImageForRow(i),
-              })
-            : el('button', {
-                class: 'btn btn-ghost',
-                style: {
-                  width: '56px', height: '56px',
-                  border: '1.5px dashed var(--border-strong)',
-                  borderRadius: '8px', flexShrink: 0,
-                  display: 'grid', placeItems: 'center',
-                  background: 'var(--bg-2)',
-                },
-                title: `Chọn ảnh cho prompt ${i + 1}`,
-                onclick: () => pickImageForRow(i),
-              }, icon('plus', 16))
-          )
-        : null;
-      const row = el('div', { class: 'prompt-row' },
-        el('div', { class: 'row-number' }, String(i + 1)),
-        thumbOrSlot,
+      const ref = form.refs[i] || null;
+      const endRef = form.endRefs[i] || null;
+      const missingStart = isFrames && !ref && Boolean(endRef);
+      if (isFrames && ref && (endRef || form.loop)) flRowCount += 1;
+
+      let mediaSlots = null;
+      if (isFrames) {
+        const showLoopGhost = !endRef && Boolean(form.loop) && Boolean(ref);
+        const canSwap = Boolean(ref || endRef);
+        const swapBtn = el('button', {
+          type: 'button',
+          class: 'fc-frame-swap',
+          disabled: !canSwap,
+          title: 'Đảo vị trí ảnh Đầu ↔ ảnh Cuối',
+          onclick: () => {
+            const tmp = form.refs[i] || null;
+            form.refs[i] = form.endRefs[i] || null;
+            form.endRefs[i] = tmp;
+            form.refs = trimTrailingNulls(form.refs);
+            form.endRefs = trimTrailingNulls(form.endRefs);
+            refreshList();
+            refreshRefPairing();
+          },
+        }, '↔');
+        mediaSlots = el('div', { class: 'fc-frame-pair' },
+          makeFrameSlot(i, 'start', ref, { label: 'Đầu' }),
+          swapBtn,
+          makeFrameSlot(i, 'end', showLoopGhost ? ref : endRef, { label: 'Cuối', isLoopGhost: showLoopGhost }),
+        );
+      } else if (isI2V) {
+        mediaSlots = makeFrameSlot(i, 'start', ref, { label: 'Ảnh' });
+      }
+
+      const textCol = el('div', { style: { flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '4px' } },
         el('textarea', {
           class: 'textarea',
           rows: 2,
-          placeholder: 'Mô tả cảnh quay...',
+          placeholder: isFrames ? 'Mô tả chuyển động giữa khung hình Đầu và Cuối...' : 'Mô tả cảnh quay...',
           oninput: (e) => {
             form.prompts[i] = e.target.value;
             refreshRefPairing();
           },
-          style: { flex: 1, minHeight: '40px' },
+          style: { width: '100%', minHeight: '44px' },
         }, p),
+        missingStart
+          ? el('div', { class: 'fc-frame-warn' }, '⚠ Đã chọn ảnh Cuối nhưng thiếu ảnh Đầu — cần thêm ảnh Đầu trước khi render')
+          : null,
+      );
+
+      const row = el('div', { class: `prompt-row${missingStart ? ' has-frame-warn' : ''}` },
+        el('div', { class: 'row-number' }, String(i + 1)),
+        mediaSlots,
+        textCol,
         el('div', { class: 'row-actions' },
           form.prompts.length > 1
             ? el('button', { class: 'btn btn-icon btn-ghost', title: 'Xóa', onclick: () => {
                 form.prompts.splice(i, 1);
                 form.refs.splice(i, 1);
+                form.endRefs.splice(i, 1);
+                form.refs = trimTrailingNulls(form.refs);
+                form.endRefs = trimTrailingNulls(form.endRefs);
                 refreshList(); refreshRefPairing();
               } }, icon('trash', 14))
             : null,
@@ -773,7 +891,11 @@ export function renderContent(root) {
       row.querySelector('textarea').value = p;
       list.appendChild(row);
     });
-    countEl.textContent = `${form.prompts.length} prompt${form.prompts.length > 1 ? 's' : ''}`;
+
+    const baseCount = `${form.prompts.length} prompt${form.prompts.length > 1 ? 's' : ''}`;
+    countEl.textContent = (isFrames && flRowCount > 0)
+      ? `${baseCount} · ${flRowCount} dòng Đầu & Cuối`
+      : baseCount;
     updateQualityHelp();
     if (_scroller) _scroller.scrollTop = _scrollTop;
   }
@@ -803,40 +925,38 @@ export function renderContent(root) {
     toast(`Đã nạp ${pickedList.length} ảnh từ Project`, 'success');
   }
 
-  // Pick / replace a single image for a specific prompt row (Project picker + local upload)
-  function pickImageForRow(idx) {
+  // Pick / replace Start or End image for a specific prompt row (Library + Google Flow + Upload from PC)
+  function pickImageForRow(idx, slot = 'start') {
+    const isEnd = slot === 'end';
+    const slotText = isEnd ? 'Ảnh Cuối' : (form.videoMode === 'components' ? 'Ảnh Thành phần' : 'Ảnh Đầu');
     openProjectMediaPicker({
       multiple: false,
       flowAccountEmail: (window.currentFlowAccount && window.currentFlowAccount.email) || null,
+      ctaLabel: `Đặt làm ${slotText} (Prompt #${idx + 1})`,
       onPick: (items) => {
         const it = items && items[0];
         if (!it) return;
-        form.refs[idx] = {
+        const entry = {
           path: it.path,
           previewUrl: it.url,
           name: it.name || 'project_image',
         };
-        if (it.prompt && !(form.prompts[idx] || '').trim()) {
-          form.prompts[idx] = it.prompt;
+        if (isEnd) {
+          form.endRefs[idx] = entry;
+        } else {
+          form.refs[idx] = entry;
+          if (it.prompt && !(form.prompts[idx] || '').trim()) {
+            form.prompts[idx] = it.prompt;
+          }
         }
         refreshList();
         refreshRefPairing();
-        toast(`Đã gán ảnh cho prompt ${idx + 1}`, 'success');
+        toast(`Đã gán ${slotText} cho prompt ${idx + 1}`, 'success');
       },
       onUploadFiles: async (files) => {
         const file = files && files[0];
         if (!file) return;
-        try {
-          const r = await api.content.uploadImage(file);
-          form.refs[idx] = {
-            path: r.path,
-            previewUrl: await makeThumbnail(file),
-            name: file.name,
-          };
-          refreshList();
-          refreshRefPairing();
-          toast(`Đã gán ảnh cho prompt ${idx + 1}`, 'success');
-        } catch (e) { toast(e.message, 'error'); }
+        await uploadFileToRowSlot(file, idx, slot);
       },
     });
   }
@@ -923,9 +1043,14 @@ export function renderContent(root) {
   const cancelBtn = root.querySelector('#cnt-cancel');
 
   startBtn.addEventListener('click', async () => {
-    // Build matched prompt + ref-image pairs, keeping their original index aligned
+    // Build matched prompt + start/end frame pairs, keeping their original index aligned
     const pairs = form.prompts
-      .map((p, i) => ({ prompt: (p || '').trim(), ref: form.refs[i] || null }))
+      .map((p, i) => ({
+        rowNum: i + 1,
+        prompt: (p || '').trim(),
+        ref: form.refs[i] || null,
+        endRef: form.endRefs[i] || null,
+      }))
       .filter(x => x.prompt);
     if (pairs.length === 0) return toast('Cần ít nhất 1 prompt', 'warning');
 
@@ -933,8 +1058,21 @@ export function renderContent(root) {
     form.concurrent = parseInt(root.querySelector('#cnt-concurrent').value || '1', 10);
     form.videosPerPrompt = Math.max(1, Math.min(4, parseInt(form.videosPerPrompt || '1', 10)));
 
+    const isComponents = form.mode === 'i2v' && form.videoMode === 'components';
+    const isFrames = form.mode === 'i2v' && !isComponents;
+
     let ref_images = null;
+    let end_images = null;
     if (form.mode === 'i2v') {
+      if (isFrames) {
+        const missingStart = pairs.find(p => p.endRef && !p.ref);
+        if (missingStart) {
+          return toast(
+            `Prompt #${missingStart.rowNum} đã chọn ảnh Cuối nhưng thiếu ảnh Đầu — hãy thêm ảnh Đầu trước khi render.`,
+            'warning',
+          );
+        }
+      }
       const withImage = pairs.filter(p => p.ref).length;
       if (withImage === 0) {
         return toast('Chế độ I2V cần ít nhất 1 ảnh tham chiếu', 'warning');
@@ -946,6 +1084,9 @@ export function renderContent(root) {
         if (!ok) return;
       }
       ref_images = pairs.map(p => p.ref ? p.ref.path : null);
+      if (isFrames && pairs.some(p => p.endRef)) {
+        end_images = pairs.map(p => p.endRef ? p.endRef.path : null);
+      }
     }
 
     const promptsToSend = pairs.map(p => p.prompt);
@@ -967,8 +1108,9 @@ export function renderContent(root) {
         concurrent: form.concurrent,
         videos_per_prompt: form.videosPerPrompt,
         reference_images: ref_images,
-        video_mode: form.mode === 'i2v' ? (form.videoMode || 'start_image') : 'start_image',
-        loop: form.mode === 'i2v' && (form.loop || form.videoMode === 'start_end_image'),
+        end_images,
+        video_mode: isComponents ? 'components' : 'start_image',
+        loop: isFrames && Boolean(form.loop),
         task_name: taskName,
         flow_account_email: targetFlowEmail,
       });
@@ -980,6 +1122,7 @@ export function renderContent(root) {
       }
       tasksStore.register(res.task_id, 'content', {
         items: expandedItems,
+        itemIds: res.item_ids || null,
         videosPerPrompt: form.videosPerPrompt,
         aspect: form.aspect,
         model: form.quality,
@@ -1574,8 +1717,10 @@ export function renderContent(root) {
       const arr = JSON.parse(injI2V);
       if (Array.isArray(arr) && arr.length) {
         form.mode = 'i2v';
+        form.videoMode = 'start_image';
         form.prompts = arr.map(x => x.prompt || '');
         form.refs = arr.map(x => (x.path ? { path: x.path, previewUrl: x.url || '', name: x.name || 'scene' } : null));
+        form.endRefs = [];
         syncFlowControlsUI();
         refreshModelDropdown();
         refreshDurationDropdown();
